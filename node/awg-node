@@ -1,0 +1,936 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0
+# AmooPG Host Crash-Guard & Module Lifecycle CLI for amneziawg.ko
+# Strictly manages ONLY amneziawg.ko outside /lib/modules. Never touches gkos or secrets.
+
+set -euo pipefail
+
+AWG_OPT_DIR="${AWG_OPT_DIR:-/opt/amneziawg}"
+AWG_STATE_DIR="${AWG_STATE_DIR:-/var/lib/amneziawg}"
+AWG_MODPROBE_CONF="${AWG_MODPROBE_CONF:-/etc/modprobe.d/amneziawg.conf}"
+AWG_SYSTEMD_UNIT="${AWG_SYSTEMD_UNIT:-/etc/systemd/system/awg-guard.service}"
+AWG_SBIN_PATH="${AWG_SBIN_PATH:-/usr/local/sbin/awg-node}"
+AWG_QUARANTINE_ROOT="${AWG_QUARANTINE_ROOT:-/root/quarantine}"
+AWG_LOCK_FILE="${AWG_LOCK_FILE:-/run/awg-node.lock}"
+AWG_SYS_MODULE_DIR="${AWG_SYS_MODULE_DIR:-/sys/module/amneziawg}"
+AWG_SYS_GKOS_DIR="${AWG_SYS_GKOS_DIR:-/sys/module/gkos}"
+AWG_BOOT_ID_FILE="${AWG_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+AWG_TAINTED_FILE="${AWG_TAINTED_FILE:-/proc/sys/kernel/tainted}"
+AWG_OS_RELEASE_FILE="${AWG_OS_RELEASE_FILE:-/etc/os-release}"
+AWG_BOOT_DIR="${AWG_BOOT_DIR:-/boot}"
+AWG_EXPECT_VERSION="${AWG_EXPECT_VERSION:-3.1.20261113-02-amoopg.1}"
+AWG_UNAME_R="${AWG_UNAME_R:-$(uname -r)}"
+AWG_SYSTEMCTL="${AWG_SYSTEMCTL:-systemctl}"
+AWG_INSMOD="${AWG_INSMOD:-/sbin/insmod}"
+AWG_RMMOD="${AWG_RMMOD:-/sbin/rmmod}"
+AWG_MODINFO="${AWG_MODINFO:-modinfo}"
+AWG_MODPROBE="${AWG_MODPROBE:-modprobe}"
+AWG_IP="${AWG_IP:-ip}"
+
+utc_now() {
+	date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+utc_compact() {
+	date -u +%Y%m%dT%H%M%SZ
+}
+
+log_msg() {
+	local level="$1"
+	shift
+	local msg="$*"
+	if command -v logger >/dev/null 2>&1; then
+		logger -t awg-node -p "daemon.${level}" -- "$msg" 2>/dev/null || true
+	fi
+	printf 'awg-node [%s]: %s\n' "$level" "$msg" >&2
+}
+
+require_root() {
+	if [ "${AWG_ALLOW_NONROOT_TEST:-0}" != "1" ] && [ "$(id -u)" -ne 0 ]; then
+		echo "awg-node: must be run as root" >&2
+		exit 1
+	fi
+}
+
+fsync_path() {
+	if command -v python3 >/dev/null 2>&1; then
+		python3 -c 'import os, sys
+for p in sys.argv[1:]:
+    if os.path.exists(p):
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)' "$@" 2>/dev/null || sync
+	elif sync -f "$@" 2>/dev/null; then
+		:
+	else
+		sync
+	fi
+}
+
+os_version_id() {
+	if [ -r "$AWG_OS_RELEASE_FILE" ]; then
+		(
+			# shellcheck disable=SC1090
+			. "$AWG_OS_RELEASE_FILE"
+			printf '%s\n' "${VERSION_ID:-unknown}"
+		)
+	else
+		printf 'unknown\n'
+	fi
+}
+
+read_boot_id() {
+	if [ -r "$AWG_BOOT_ID_FILE" ]; then
+		tr -d '[:space:]' < "$AWG_BOOT_ID_FILE"
+	else
+		printf 'unknown-boot-id'
+	fi
+}
+
+is_taint_die() {
+	local val=0
+	if [ -r "$AWG_TAINTED_FILE" ]; then
+		val=$(tr -d '[:space:]' < "$AWG_TAINTED_FILE" 2>/dev/null || echo 0)
+	fi
+	case "$val" in
+		''|*[!0-9]*) val=0 ;;
+	esac
+	# Bit 7 (128) = TAINT_DIE (kernel oops/BUG occurred)
+	if [ $(( (val >> 7) & 1 )) -ne 0 ]; then
+		return 0
+	fi
+	return 1
+}
+
+is_module_loaded() {
+	[ -d "$AWG_SYS_MODULE_DIR" ]
+}
+
+module_refcnt() {
+	if [ -r "$AWG_SYS_MODULE_DIR/refcnt" ]; then
+		local rc
+		rc=$(tr -d '[:space:]' < "$AWG_SYS_MODULE_DIR/refcnt" 2>/dev/null || echo 0)
+		case "$rc" in
+			''|*[!0-9-]*) printf '0\n' ;;
+			*) printf '%s\n' "$rc" ;;
+		esac
+	else
+		printf '0\n'
+	fi
+}
+
+awg_link_names() {
+	"$AWG_IP" -o link show type amneziawg 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); if ($2 != "") print $2}' || true
+}
+
+awg_link_count() {
+	local names
+	names=$(awg_link_names)
+	if [ -z "$names" ]; then
+		printf '0\n'
+	else
+		printf '%s\n' "$names" | wc -l | tr -d '[:space:]'
+	fi
+}
+
+gkos_link_count() {
+	local out
+	out=$("$AWG_IP" -o link show type gkos 2>/dev/null || true)
+	if [ -z "$out" ]; then
+		printf '0\n'
+	else
+		printf '%s\n' "$out" | wc -l | tr -d '[:space:]'
+	fi
+}
+
+extract_strings() {
+	local f="$1"
+	if command -v strings >/dev/null 2>&1; then
+		LC_ALL=C strings -n 4 "$f"
+	else
+		LC_ALL=C tr -c '[:print:]\n' '\n' < "$f" | awk 'length($0) >= 4'
+	fi
+}
+
+extract_comment_section() {
+	local f="$1"
+	if command -v readelf >/dev/null 2>&1; then
+		LC_ALL=C readelf -p .comment "$f" 2>/dev/null || extract_strings "$f"
+	else
+		extract_strings "$f"
+	fi
+}
+
+make_quarantine_dir() {
+	local tag="$1"
+	local qdir="${AWG_QUARANTINE_ROOT}/awg-${tag}-$(utc_compact)-$$"
+	mkdir -p -m 0700 "$qdir"
+	printf '%s\n' "$qdir"
+}
+
+record_event() {
+	mkdir -p -m 0700 "$AWG_STATE_DIR"
+	printf '%s %s\n' "$(utc_now)" "$*" > "$AWG_STATE_DIR/last_event.tmp"
+	fsync_path "$AWG_STATE_DIR/last_event.tmp"
+	mv "$AWG_STATE_DIR/last_event.tmp" "$AWG_STATE_DIR/last_event"
+	fsync_path "$AWG_STATE_DIR"
+}
+
+trip_from_armed() {
+	local reason="$1"
+	local cur_boot="$2"
+	mkdir -p -m 0700 "$AWG_STATE_DIR"
+	if [ -f "$AWG_STATE_DIR/armed" ]; then
+		cp -p "$AWG_STATE_DIR/armed" "$AWG_STATE_DIR/tripped.tmp"
+	else
+		: > "$AWG_STATE_DIR/tripped.tmp"
+	fi
+	{
+		printf 'tripped_at=%s\n' "$(utc_now)"
+		printf 'reason=%s\n' "$reason"
+		printf 'cur_boot_id=%s\n' "$cur_boot"
+	} >> "$AWG_STATE_DIR/tripped.tmp"
+	fsync_path "$AWG_STATE_DIR/tripped.tmp"
+	mv "$AWG_STATE_DIR/tripped.tmp" "$AWG_STATE_DIR/tripped"
+	rm -f "$AWG_STATE_DIR/armed"
+	fsync_path "$AWG_STATE_DIR"
+	log_msg crit "CRASH GUARD TRIPPED (reason=${reason}); amneziawg.ko disabled until 'awg-node rearm'"
+}
+
+resolve_host_wireguard_ko() {
+	local krel="$1"
+	if [ -n "${AWG_HOST_WG_KO:-}" ]; then
+		printf '%s\n' "$AWG_HOST_WG_KO"
+		return 0
+	fi
+	local p
+	p=$("$AWG_MODINFO" -k "$krel" -n wireguard 2>/dev/null || true)
+	if [ -n "$p" ] && [ -f "$p" ]; then
+		printf '%s\n' "$p"
+		return 0
+	fi
+	for cand in \
+		"/lib/modules/${krel}/kernel/drivers/net/wireguard/wireguard.ko" \
+		"/lib/modules/${krel}/kernel/drivers/net/wireguard/wireguard.ko.zst" \
+		"/lib/modules/${krel}/kernel/drivers/net/wireguard/wireguard.ko.xz"; do
+		if [ -f "$cand" ]; then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
+verify_modversions_join() {
+	local ko="$1"
+	local ref_ko="$2"
+	local ko_mv ref_mv counts shared mismatch
+
+	ko_mv=$("$AWG_MODPROBE" --dump-modversions "$ko" 2>/dev/null) || {
+		echo "awg-node: failed to dump modversions from $ko" >&2
+		return 1
+	}
+	ref_mv=$("$AWG_MODPROBE" --dump-modversions "$ref_ko" 2>/dev/null) || {
+		echo "awg-node: failed to dump modversions from host reference $ref_ko" >&2
+		return 1
+	}
+
+	counts=$(awk '
+		NR == FNR {
+			if (NF >= 2) ref[$2] = $1
+			next
+		}
+		NF >= 2 && ($2 in ref) {
+			shared++
+			if (ref[$2] != $1) {
+				mismatch++
+				printf "awg-node: modversion CRC mismatch on %s: ko=%s host=%s\n", $2, $1, ref[$2] > "/dev/stderr"
+			}
+		}
+		END {
+			printf "%d %d\n", shared + 0, mismatch + 0
+		}
+	' <(printf '%s\n' "$ref_mv") <(printf '%s\n' "$ko_mv"))
+
+	shared="${counts%% *}"
+	mismatch="${counts#* }"
+	if [ "$mismatch" -ne 0 ]; then
+		echo "awg-node: REJECTED $ko: $mismatch symbol CRC mismatch(es) vs $ref_ko" >&2
+		return 1
+	fi
+	if [ "$shared" -lt 15 ]; then
+		echo "awg-node: REJECTED $ko: insufficient shared modversion symbols ($shared < 15) vs $ref_ko" >&2
+		return 1
+	fi
+	return 0
+}
+
+validate_ko_binary() {
+	local ko="$1"
+	local target_krel="$2"
+	local os_ver="$3"
+	local name ver vmagic vmagic_krel host_wg strs comment
+
+	if [ ! -f "$ko" ]; then
+		echo "awg-node: module file not found: $ko" >&2
+		return 1
+	fi
+
+	name=$("$AWG_MODINFO" -F name "$ko" 2>/dev/null | tr -d '[:space:]')
+	if [ "$name" != "amneziawg" ]; then
+		echo "awg-node: REJECTED $ko: modinfo name='$name' (expected 'amneziawg')" >&2
+		return 1
+	fi
+
+	ver=$("$AWG_MODINFO" -F version "$ko" 2>/dev/null | tr -d '[:space:]')
+	if [ "$ver" != "$AWG_EXPECT_VERSION" ]; then
+		echo "awg-node: REJECTED $ko: modinfo version='$ver' (expected '$AWG_EXPECT_VERSION')" >&2
+		return 1
+	fi
+
+	vmagic=$("$AWG_MODINFO" -F vermagic "$ko" 2>/dev/null)
+	vmagic_krel="${vmagic%% *}"
+	if [ "$vmagic_krel" != "$target_krel" ]; then
+		echo "awg-node: REJECTED $ko: vermagic kernel '$vmagic_krel' != '$target_krel'" >&2
+		return 1
+	fi
+
+	# Slab & workqueue coexistence interlock: refuse any unpatched module that collides with gkos.ko!
+	strs=$(extract_strings "$ko")
+	for req in amneziawg_peer amneziawg_allowedips_node amneziawg_ratelimiter_entry awg-kex-%s awg-crypt-%s; do
+		if ! printf '%s\n' "$strs" | grep -Fx "$req" >/dev/null; then
+			echo "awg-node: REJECTED $ko: missing required isolated symbol/cache string '$req'" >&2
+			return 1
+		fi
+	done
+	for forbidden in wg_peer allowedips_node ratelimiter_entry wg-kex-%s wg-crypt-%s; do
+		if printf '%s\n' "$strs" | grep -Fx "$forbidden" >/dev/null; then
+			echo "awg-node: REJECTED $ko: found colliding upstream slab/workqueue string '$forbidden'" >&2
+			return 1
+		fi
+	done
+
+	# Distro GCC toolchain watermark check (Ubuntu 24.04 HWE gcc-13 vs Ubuntu 26.04 gcc-14/15)
+	comment=$(extract_comment_section "$ko")
+	if [ "$os_ver" = "24.04" ]; then
+		if ! printf '%s\n' "$comment" | grep -E 'GCC: \(Ubuntu 13\.' >/dev/null; then
+			echo "awg-node: REJECTED $ko on Ubuntu 24.04: missing gcc-13 watermark in .comment" >&2
+			return 1
+		fi
+	elif [ "$os_ver" = "26.04" ]; then
+		if printf '%s\n' "$comment" | grep -E 'GCC: \(Ubuntu 13\.' >/dev/null; then
+			echo "awg-node: REJECTED $ko on Ubuntu 26.04: built with Ubuntu 24.04 gcc-13 toolchain" >&2
+			return 1
+		fi
+	fi
+
+	# Exact vermagic & >=15 shared modversions CRC join against host's in-tree wireguard.ko
+	if host_wg=$(resolve_host_wireguard_ko "$target_krel"); then
+		local host_vmagic
+		host_vmagic=$("$AWG_MODINFO" -F vermagic "$host_wg" 2>/dev/null)
+		if [ "$vmagic" != "$host_vmagic" ]; then
+			echo "awg-node: REJECTED $ko: vermagic '$vmagic' != host wireguard.ko '$host_vmagic'" >&2
+			return 1
+		fi
+		verify_modversions_join "$ko" "$host_wg" || return 1
+	else
+		echo "awg-node: REJECTED $ko: cannot locate host reference wireguard.ko for kernel $target_krel" >&2
+		return 1
+	fi
+
+	return 0
+}
+
+write_modprobe_blacklist() {
+	mkdir -p "$(dirname "$AWG_MODPROBE_CONF")"
+	cat > "${AWG_MODPROBE_CONF}.tmp" <<'EOF'
+# Managed by awg-node. Prevent kernel request_module() autoload via rtnl/genl aliases.
+blacklist amneziawg
+install amneziawg /bin/false
+EOF
+	chmod 0644 "${AWG_MODPROBE_CONF}.tmp"
+	fsync_path "${AWG_MODPROBE_CONF}.tmp"
+	mv "${AWG_MODPROBE_CONF}.tmp" "$AWG_MODPROBE_CONF"
+	fsync_path "$(dirname "$AWG_MODPROBE_CONF")"
+}
+
+write_systemd_unit() {
+	mkdir -p "$(dirname "$AWG_SYSTEMD_UNIT")"
+	cat > "${AWG_SYSTEMD_UNIT}.tmp" <<EOF
+[Unit]
+Description=AmooPG AmneziaWG Kernel Module Crash Guard
+DefaultDependencies=no
+RequiresMountsFor=/opt/amneziawg /var/lib/amneziawg
+After=local-fs.target systemd-modules-load.service
+Before=docker.service containerd.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${AWG_SBIN_PATH} guard-start
+ExecStop=${AWG_SBIN_PATH} guard-stop
+TimeoutStartSec=30
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	chmod 0644 "${AWG_SYSTEMD_UNIT}.tmp"
+	fsync_path "${AWG_SYSTEMD_UNIT}.tmp"
+	mv "${AWG_SYSTEMD_UNIT}.tmp" "$AWG_SYSTEMD_UNIT"
+	fsync_path "$(dirname "$AWG_SYSTEMD_UNIT")"
+}
+
+stage_module_files() {
+	local ko="$1"
+	local krel="$2"
+	local os_ver="$3"
+	local mod_dir="${AWG_OPT_DIR}/modules/${krel}"
+
+	if [ -d "$mod_dir" ] && [ -n "$(ls -A "$mod_dir" 2>/dev/null || true)" ]; then
+		local qdir
+		qdir=$(make_quarantine_dir "replace-${krel}")
+		mv "$mod_dir"/* "$qdir"/
+	fi
+
+	mkdir -p -m 0755 "$mod_dir"
+	install -m 0644 "$ko" "${mod_dir}/amneziawg.ko"
+	(
+		cd "$mod_dir"
+		sha256sum amneziawg.ko > amneziawg.ko.sha256
+	)
+	chmod 0644 "${mod_dir}/amneziawg.ko.sha256"
+	printf '%s\n' "$os_ver" > "${mod_dir}/DISTRO_ID"
+	chmod 0644 "${mod_dir}/DISTRO_ID"
+	fsync_path "${mod_dir}/amneziawg.ko" "${mod_dir}/amneziawg.ko.sha256" "${mod_dir}/DISTRO_ID" "$mod_dir"
+}
+
+cmd_install() {
+	local ko=""
+	local stage_only=0
+
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--stage-only) stage_only=1; shift ;;
+			-*) echo "awg-node install: unknown option: $1" >&2; exit 2 ;;
+			*)
+				if [ -z "$ko" ]; then
+					ko="$1"
+					shift
+				else
+					echo "awg-node install: unexpected argument: $1" >&2
+					exit 2
+				fi
+				;;
+		esac
+	done
+
+	if [ -z "$ko" ]; then
+		echo "usage: awg-node install <MODULE.ko> [--stage-only]" >&2
+		exit 2
+	fi
+
+	local krel="$AWG_UNAME_R"
+	local os_ver
+	os_ver=$(os_version_id)
+
+	validate_ko_binary "$ko" "$krel" "$os_ver"
+
+	if is_module_loaded; then
+		local loaded_src new_src
+		loaded_src=$(tr -d '[:space:]' < "$AWG_SYS_MODULE_DIR/srcversion" 2>/dev/null || true)
+		new_src=$("$AWG_MODINFO" -F srcversion "$ko" 2>/dev/null | tr -d '[:space:]')
+		if [ -n "$loaded_src" ] && [ "$loaded_src" != "$new_src" ]; then
+			if [ "$(awg_link_count)" -gt 0 ] || [ "$(module_refcnt)" -gt 0 ]; then
+				echo "awg-node install: refusing to replace loaded module (srcversion=$loaded_src) while active links/references exist" >&2
+				exit 2
+			fi
+		fi
+	fi
+
+	mkdir -p -m 0755 "$AWG_OPT_DIR/modules"
+	mkdir -p -m 0700 "$AWG_STATE_DIR"
+	stage_module_files "$ko" "$krel" "$os_ver"
+	write_modprobe_blacklist
+	write_systemd_unit
+
+	if [ "${AWG_SKIP_SYSTEMCTL:-0}" != "1" ]; then
+		"$AWG_SYSTEMCTL" daemon-reload
+		"$AWG_SYSTEMCTL" enable awg-guard.service >/dev/null 2>&1 || true
+	fi
+
+	record_event "installed kernel=${krel} distro=${os_ver} stage_only=${stage_only}"
+	if [ "$stage_only" -eq 0 ]; then
+		if [ "${AWG_SKIP_SYSTEMCTL:-0}" = "1" ]; then
+			cmd_guard_start_unlocked
+		else
+			"$AWG_SYSTEMCTL" start awg-guard.service
+		fi
+	fi
+}
+
+cmd_add_module() {
+	if [ $# -ne 1 ]; then
+		echo "usage: awg-node add-module <MODULE.ko>" >&2
+		exit 2
+	fi
+	local ko="$1"
+	if [ ! -f "$ko" ]; then
+		echo "awg-node add-module: file not found: $ko" >&2
+		exit 1
+	fi
+	local vmagic target_krel os_ver
+	vmagic=$("$AWG_MODINFO" -F vermagic "$ko" 2>/dev/null || true)
+	target_krel="${vmagic%% *}"
+	if [ -z "$target_krel" ]; then
+		echo "awg-node add-module: cannot read vermagic from $ko" >&2
+		exit 1
+	fi
+	if [ ! -f "${AWG_BOOT_DIR}/vmlinuz-${target_krel}" ]; then
+		echo "awg-node add-module: kernel image ${AWG_BOOT_DIR}/vmlinuz-${target_krel} is not installed" >&2
+		exit 1
+	fi
+	os_ver=$(os_version_id)
+	validate_ko_binary "$ko" "$target_krel" "$os_ver"
+	mkdir -p -m 0755 "$AWG_OPT_DIR/modules"
+	stage_module_files "$ko" "$target_krel" "$os_ver"
+	record_event "added_module kernel=${target_krel} distro=${os_ver}"
+}
+
+cmd_guard_start_unlocked() {
+	mkdir -p -m 0700 "$AWG_STATE_DIR"
+	local cur_boot
+	cur_boot=$(read_boot_id)
+
+	# 1. Operator disable check (R-1) -> exit 0 unloaded so docker.service starts & node falls back
+	if [ -f "$AWG_STATE_DIR/disabled" ]; then
+		log_msg notice "guard is DISABLED ($AWG_STATE_DIR/disabled); leaving amneziawg.ko unloaded for amneziawg-go fallback"
+		return 0
+	fi
+
+	# 2. Crash-tripped check -> exit 0 unloaded
+	if [ -f "$AWG_STATE_DIR/tripped" ]; then
+		log_msg warning "guard is TRIPPED ($AWG_STATE_DIR/tripped); leaving amneziawg.ko unloaded for amneziawg-go fallback"
+		return 0
+	fi
+
+	# 3. Previous armed state check (unclean reboot or kernel oops)
+	if [ -f "$AWG_STATE_DIR/armed" ]; then
+		local armed_boot
+		armed_boot=$(sed -n 's/^boot_id=//p' "$AWG_STATE_DIR/armed" | head -1 | tr -d '[:space:]')
+		if [ "$armed_boot" != "$cur_boot" ]; then
+			trip_from_armed "unclean_reboot" "$cur_boot"
+			return 0
+		fi
+		if is_taint_die; then
+			trip_from_armed "kernel_taint_die" "$cur_boot"
+			return 0
+		fi
+		if is_module_loaded; then
+			if [ -w "$AWG_SYS_MODULE_DIR/parameters/enabled" ]; then
+				printf 'Y\n' > "$AWG_SYS_MODULE_DIR/parameters/enabled" 2>/dev/null || true
+			fi
+			return 0
+		fi
+	fi
+
+	if is_taint_die; then
+		trip_from_armed "kernel_taint_die_pre_load" "$cur_boot"
+		return 0
+	fi
+
+	# 4. Staged module presence check for running kernel (clean kernel-upgrade fallback!)
+	local krel="$AWG_UNAME_R"
+	local mod_dir="${AWG_OPT_DIR}/modules/${krel}"
+	local ko="${mod_dir}/amneziawg.ko"
+	if [ ! -f "$ko" ]; then
+		log_msg notice "no amneziawg.ko staged for running kernel ${krel}; leaving unloaded for automatic amneziawg-go fallback"
+		record_event "no_module_for_kernel kernel=${krel}"
+		return 0
+	fi
+
+	# 5. Pre-insmod integrity & ABI verification (do NOT arm if static checks fail)
+	local os_ver staged_distro vmagic vmagic_krel ver sha
+	os_ver=$(os_version_id)
+	if [ ! -f "${mod_dir}/amneziawg.ko.sha256" ] || ! (cd "$mod_dir" && sha256sum -c amneziawg.ko.sha256 >/dev/null 2>&1); then
+		log_msg err "SHA-256 verification failed for ${ko}; leaving unloaded"
+		record_event "preload_sha256_failed kernel=${krel}"
+		return 0
+	fi
+	if [ -f "${mod_dir}/DISTRO_ID" ]; then
+		staged_distro=$(tr -d '[:space:]' < "${mod_dir}/DISTRO_ID")
+		if [ "$os_ver" != "unknown" ] && [ "$staged_distro" != "$os_ver" ]; then
+			log_msg err "DISTRO_ID mismatch (${staged_distro} != ${os_ver}) for ${ko}; leaving unloaded"
+			record_event "preload_distro_mismatch staged=${staged_distro} host=${os_ver}"
+			return 0
+		fi
+	fi
+	vmagic=$("$AWG_MODINFO" -F vermagic "$ko" 2>/dev/null || true)
+	vmagic_krel="${vmagic%% *}"
+	if [ "$vmagic_krel" != "$krel" ]; then
+		log_msg err "vermagic mismatch ('${vmagic_krel}' != '${krel}') for ${ko}; leaving unloaded"
+		record_event "preload_vermagic_mismatch kernel=${krel}"
+		return 0
+	fi
+
+	ver=$("$AWG_MODINFO" -F version "$ko" 2>/dev/null | tr -d '[:space:]')
+	sha=$(awk '{print $1}' "${mod_dir}/amneziawg.ko.sha256")
+
+	# 6. Arm + fsync BEFORE insmod
+	cat > "$AWG_STATE_DIR/armed.tmp" <<EOF
+boot_id=${cur_boot}
+kernel=${krel}
+version=${ver}
+sha256=${sha}
+armed_at=$(utc_now)
+EOF
+	chmod 0600 "$AWG_STATE_DIR/armed.tmp"
+	fsync_path "$AWG_STATE_DIR/armed.tmp"
+	mv "$AWG_STATE_DIR/armed.tmp" "$AWG_STATE_DIR/armed"
+	fsync_path "$AWG_STATE_DIR"
+
+	if ! is_module_loaded; then
+		if ! "$AWG_INSMOD" "$ko"; then
+			if is_taint_die; then
+				trip_from_armed "oops_during_insmod" "$cur_boot"
+			else
+				rm -f "$AWG_STATE_DIR/armed"
+				fsync_path "$AWG_STATE_DIR"
+				log_msg err "insmod failed cleanly for ${ko}; disarmed and falling back to amneziawg-go"
+				record_event "insmod_failed kernel=${krel}"
+			fi
+			return 0
+		fi
+	fi
+
+	if is_taint_die; then
+		trip_from_armed "oops_after_insmod" "$cur_boot"
+		return 0
+	fi
+
+	if [ -w "$AWG_SYS_MODULE_DIR/parameters/enabled" ]; then
+		printf 'Y\n' > "$AWG_SYS_MODULE_DIR/parameters/enabled" 2>/dev/null || true
+	fi
+	record_event "loaded kernel=${krel} version=${ver}"
+	log_msg info "loaded amneziawg.ko (${ver}) for kernel ${krel}"
+	return 0
+}
+
+cmd_guard_stop_unlocked() {
+	mkdir -p -m 0700 "$AWG_STATE_DIR"
+	local cur_boot
+	cur_boot=$(read_boot_id)
+
+	# K-5: If kernel oopsed (TAINT_DIE), trip guard and never run rmmod on a tainted kernel.
+	if is_taint_die; then
+		if [ -f "$AWG_STATE_DIR/armed" ]; then
+			trip_from_armed "kernel_taint_die_at_shutdown" "$cur_boot"
+		fi
+		return 0
+	fi
+
+	# Clean up residual host-netns amneziawg interfaces on OS shutdown
+	local dev
+	for dev in $(awg_link_names); do
+		"$AWG_IP" link del dev "$dev" >/dev/null 2>&1 || true
+	done
+
+	# Retry rmmod up to 5 x 200ms in case container netns teardown is finishing asynchronously
+	if is_module_loaded; then
+		local attempt
+		for attempt in 1 2 3 4 5; do
+			"$AWG_RMMOD" amneziawg >/dev/null 2>&1 || true
+			if ! is_module_loaded; then
+				break
+			fi
+			sleep 0.2
+		done
+	fi
+
+	if is_taint_die; then
+		if [ -f "$AWG_STATE_DIR/armed" ]; then
+			trip_from_armed "kernel_taint_die_during_rmmod" "$cur_boot"
+		fi
+		return 0
+	fi
+
+	# Disarm cleanly whenever TAINT_DIE == 0 so clean reboots never false-trip (K-5)
+	rm -f "$AWG_STATE_DIR/armed"
+	fsync_path "$AWG_STATE_DIR"
+	record_event "guard_stopped_clean"
+	return 0
+}
+
+assert_unused_for_unload() {
+	local caller="$1"
+	local links rc
+	links=$(awg_link_count)
+	if [ "$links" -gt 0 ]; then
+		echo "awg-node ${caller}: refusing unload while ${links} amneziawg interface(s) exist in host netns" >&2
+		exit 2
+	fi
+	if is_module_loaded; then
+		rc=$(module_refcnt)
+		if [ "$rc" -gt 0 ]; then
+			echo "awg-node ${caller}: refusing unload while /sys/module/amneziawg/refcnt=${rc} (> 0)" >&2
+			exit 2
+		fi
+	fi
+}
+
+cmd_stop() {
+	local force=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--force) force=1; shift ;;
+			*) echo "usage: awg-node stop [--force]" >&2; exit 2 ;;
+		esac
+	done
+
+	if [ "$force" -eq 0 ]; then
+		assert_unused_for_unload "stop"
+	fi
+
+	if is_taint_die; then
+		local cur_boot
+		cur_boot=$(read_boot_id)
+		trip_from_armed "kernel_taint_die_on_stop" "$cur_boot"
+		exit 1
+	fi
+
+	if [ "$force" -eq 1 ]; then
+		local dev
+		for dev in $(awg_link_names); do
+			"$AWG_IP" link del dev "$dev" >/dev/null 2>&1 || true
+		done
+	fi
+
+	if is_module_loaded; then
+		"$AWG_RMMOD" amneziawg
+	fi
+	rm -f "$AWG_STATE_DIR/armed"
+	fsync_path "$AWG_STATE_DIR"
+	record_event "stopped_manual force=${force}"
+}
+
+cmd_disable() {
+	mkdir -p -m 0700 "$AWG_STATE_DIR"
+	cat > "$AWG_STATE_DIR/disabled.tmp" <<EOF
+disabled_at=$(utc_now)
+boot_id=$(read_boot_id)
+EOF
+	chmod 0600 "$AWG_STATE_DIR/disabled.tmp"
+	fsync_path "$AWG_STATE_DIR/disabled.tmp"
+	mv "$AWG_STATE_DIR/disabled.tmp" "$AWG_STATE_DIR/disabled"
+	fsync_path "$AWG_STATE_DIR"
+
+	if [ -w "$AWG_SYS_MODULE_DIR/parameters/enabled" ]; then
+		printf 'N\n' > "$AWG_SYS_MODULE_DIR/parameters/enabled"
+	fi
+	record_event "disabled_by_operator"
+	log_msg notice "kernel AmneziaWG engine disabled (enabled=N, $AWG_STATE_DIR/disabled persisted)"
+}
+
+cmd_enable() {
+	if [ -f "$AWG_STATE_DIR/disabled" ]; then
+		local qdir
+		qdir=$(make_quarantine_dir "disabled")
+		mv "$AWG_STATE_DIR/disabled" "$qdir/disabled"
+		fsync_path "$AWG_STATE_DIR" "$qdir"
+	fi
+	record_event "enabled_by_operator"
+	if is_module_loaded; then
+		if [ -w "$AWG_SYS_MODULE_DIR/parameters/enabled" ]; then
+			printf 'Y\n' > "$AWG_SYS_MODULE_DIR/parameters/enabled"
+		fi
+		log_msg info "kernel AmneziaWG engine enabled (enabled=Y)"
+	else
+		cmd_guard_start_unlocked
+	fi
+}
+
+cmd_rearm() {
+	if [ -f "$AWG_STATE_DIR/tripped" ]; then
+		local qdir
+		qdir=$(make_quarantine_dir "tripped")
+		mv "$AWG_STATE_DIR/tripped" "$qdir/tripped"
+		fsync_path "$AWG_STATE_DIR" "$qdir"
+	fi
+	if [ -f "$AWG_STATE_DIR/disabled" ]; then
+		local qdir_dis
+		qdir_dis=$(make_quarantine_dir "disabled-rearm")
+		mv "$AWG_STATE_DIR/disabled" "$qdir_dis/disabled"
+		fsync_path "$AWG_STATE_DIR" "$qdir_dis"
+	fi
+	record_event "rearmed_by_operator"
+	cmd_guard_start_unlocked
+}
+
+cmd_uninstall() {
+	assert_unused_for_unload "uninstall"
+
+	if [ "${AWG_SKIP_SYSTEMCTL:-0}" != "1" ]; then
+		"$AWG_SYSTEMCTL" stop awg-guard.service >/dev/null 2>&1 || true
+		"$AWG_SYSTEMCTL" disable awg-guard.service >/dev/null 2>&1 || true
+	fi
+
+	if is_module_loaded; then
+		"$AWG_RMMOD" amneziawg
+	fi
+
+	local qdir
+	qdir=$(make_quarantine_dir "uninstall")
+	[ -e "$AWG_SYSTEMD_UNIT" ] && mv "$AWG_SYSTEMD_UNIT" "$qdir/"
+	[ -e "$AWG_MODPROBE_CONF" ] && mv "$AWG_MODPROBE_CONF" "$qdir/"
+	[ -d "$AWG_OPT_DIR" ] && mv "$AWG_OPT_DIR" "$qdir/opt-amneziawg"
+	[ -d "$AWG_STATE_DIR" ] && mv "$AWG_STATE_DIR" "$qdir/var-lib-amneziawg"
+	fsync_path "$qdir"
+
+	if [ "${AWG_SKIP_SYSTEMCTL:-0}" != "1" ]; then
+		"$AWG_SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+	fi
+	log_msg info "uninstalled cleanly; all artifacts quarantined in ${qdir}"
+}
+
+cmd_status() {
+	local gstate="disarmed"
+	local dis_flag="no"
+	local loaded="no"
+	local param_en="n/a"
+	local rc="0"
+	local ver="none"
+	local srcver="none"
+	local krel="$AWG_UNAME_R"
+	local os_ver
+	os_ver=$(os_version_id)
+
+	if [ -f "$AWG_STATE_DIR/disabled" ]; then
+		dis_flag="yes"
+	fi
+	if [ -f "$AWG_STATE_DIR/tripped" ]; then
+		gstate="tripped"
+	elif [ "$dis_flag" = "yes" ]; then
+		gstate="disabled"
+	elif [ -f "$AWG_STATE_DIR/armed" ]; then
+		gstate="armed"
+	elif [ ! -f "${AWG_OPT_DIR}/modules/${krel}/amneziawg.ko" ]; then
+		gstate="no_module_for_kernel"
+	fi
+
+	if is_module_loaded; then
+		loaded="yes"
+		rc=$(module_refcnt)
+		[ -r "$AWG_SYS_MODULE_DIR/version" ] && ver=$(tr -d '[:space:]' < "$AWG_SYS_MODULE_DIR/version")
+		[ -r "$AWG_SYS_MODULE_DIR/srcversion" ] && srcver=$(tr -d '[:space:]' < "$AWG_SYS_MODULE_DIR/srcversion")
+		[ -r "$AWG_SYS_MODULE_DIR/parameters/enabled" ] && param_en=$(tr -d '[:space:]' < "$AWG_SYS_MODULE_DIR/parameters/enabled")
+	fi
+
+	local staged_list=""
+	if [ -d "${AWG_OPT_DIR}/modules" ]; then
+		local d
+		for d in "${AWG_OPT_DIR}/modules"/*; do
+			[ -f "${d}/amneziawg.ko" ] && staged_list="${staged_list:+${staged_list},}$(basename "$d")"
+		done
+	fi
+	[ -z "$staged_list" ] && staged_list="none"
+
+	local missing_list=""
+	local vml k
+	for vml in "${AWG_BOOT_DIR}"/vmlinuz-*; do
+		[ -e "$vml" ] || continue
+		k="${vml#"${AWG_BOOT_DIR}/vmlinuz-"}"
+		if [ ! -f "${AWG_OPT_DIR}/modules/${k}/amneziawg.ko" ]; then
+			missing_list="${missing_list:+${missing_list},}${k}"
+		fi
+	done
+	[ -z "$missing_list" ] && missing_list="none"
+
+	local gkos_loaded="no"
+	[ -d "$AWG_SYS_GKOS_DIR" ] && gkos_loaded="yes"
+
+	local panic_val="n/a" oops_val="n/a"
+	[ -r /proc/sys/kernel/panic ] && panic_val=$(tr -d '[:space:]' < /proc/sys/kernel/panic)
+	[ -r /proc/sys/kernel/panic_on_oops ] && oops_val=$(tr -d '[:space:]' < /proc/sys/kernel/panic_on_oops)
+
+	printf 'guard_state=%s\n' "$gstate"
+	printf 'disabled_flag=%s\n' "$dis_flag"
+	printf 'module_loaded=%s\n' "$loaded"
+	printf 'param_enabled=%s\n' "$param_en"
+	printf 'refcnt=%s\n' "$rc"
+	printf 'version=%s\n' "$ver"
+	printf 'srcversion=%s\n' "$srcver"
+	printf 'running_kernel=%s\n' "$krel"
+	printf 'distro_version=%s\n' "$os_ver"
+	printf 'staged_kernels=%s\n' "$staged_list"
+	printf 'missing_installed_kernels=%s\n' "$missing_list"
+	printf 'awg_link_count=%s\n' "$(awg_link_count)"
+	printf 'gkos_loaded=%s\n' "$gkos_loaded"
+	printf 'gkos_link_count=%s\n' "$(gkos_link_count)"
+	printf 'panic_sysctls=panic:%s,panic_on_oops:%s\n' "$panic_val" "$oops_val"
+}
+
+with_lock() {
+	mkdir -p "$(dirname "$AWG_LOCK_FILE")"
+	exec 9>"$AWG_LOCK_FILE"
+	flock -x 9
+	"$@"
+}
+
+main() {
+	if [ $# -lt 1 ]; then
+		echo "usage: awg-node {install|add-module|guard-start|guard-stop|disable|enable|stop|rearm|status|uninstall}" >&2
+		exit 2
+	fi
+	local sub="$1"
+	shift
+	case "$sub" in
+		status)
+			cmd_status "$@"
+			;;
+		install)
+			require_root
+			with_lock cmd_install "$@"
+			;;
+		add-module)
+			require_root
+			with_lock cmd_add_module "$@"
+			;;
+		guard-start)
+			require_root
+			with_lock cmd_guard_start_unlocked "$@"
+			;;
+		guard-stop)
+			require_root
+			with_lock cmd_guard_stop_unlocked "$@"
+			;;
+		disable)
+			require_root
+			with_lock cmd_disable "$@"
+			;;
+		enable)
+			require_root
+			with_lock cmd_enable "$@"
+			;;
+		stop)
+			require_root
+			with_lock cmd_stop "$@"
+			;;
+		rearm)
+			require_root
+			with_lock cmd_rearm "$@"
+			;;
+		uninstall)
+			require_root
+			with_lock cmd_uninstall "$@"
+			;;
+		*)
+			echo "awg-node: unknown subcommand '$sub'" >&2
+			exit 2
+			;;
+	esac
+}
+
+main "$@"

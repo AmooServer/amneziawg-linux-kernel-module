@@ -421,7 +421,7 @@ static int wg_get_device_dump(struct sk_buff *skb, struct netlink_callback *cb)
 	int ret = -EMSGSIZE;
 	bool done = true;
 	void *hdr;
-	char buf[32];
+	u8 buf[HEADER_PROTECTION_KEY_SIZE];
 
 	rtnl_lock();
 	mutex_lock(&wg->device_update_lock);
@@ -473,15 +473,13 @@ static int wg_get_device_dump(struct sk_buff *skb, struct netlink_callback *cb)
 				nla_put_string(skb, WGDEVICE_A_I5, wg->ispecs[4].desc)))
 			goto out;
 
-		down_read(&wg->header_protection.lock);
-		if (wg->header_protection.has_protection) {
-			awg_header_protection_get_key(&wg->header_protection, buf);
-			if (nla_put(skb, WGDEVICE_A_HEADER_PROTECTION_KEY, HEADER_PROTECTION_KEY_SIZE, buf)) {
-				up_read(&wg->header_protection.lock);
+		if (awg_header_protection_get_key(&wg->header_protection, buf)) {
+			bool fail = nla_put(skb, WGDEVICE_A_HEADER_PROTECTION_KEY,
+					    HEADER_PROTECTION_KEY_SIZE, buf);
+			memzero_explicit(buf, sizeof(buf));
+			if (fail)
 				goto out;
-			}
 		}
-		up_read(&wg->header_protection.lock);
 
 		down_read(&wg->static_identity.lock);
 		if (wg->static_identity.has_identity) {
@@ -750,9 +748,10 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 {
 	struct wg_device *wg = lookup_interface(info->attrs, skb);
 	u32_range_t init_header, resp_header, cookie_header, transport_header;
+	u16 new_jc, new_jmin, new_jmax;
+	u16 new_s1, new_s2, new_s3, new_s4;
 	u32 flags = 0;
 	int ret;
-	u16 val16;
 	bool has_protection;
 
 	if (IS_ERR(wg)) {
@@ -762,9 +761,6 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 
 	rtnl_lock();
 	mutex_lock(&wg->device_update_lock);
-
-	has_protection = wg->header_protection.has_protection ||
-		info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY];
 
 	if (info->attrs[WGDEVICE_A_FLAGS])
 		flags = nla_get_u32(info->attrs[WGDEVICE_A_FLAGS]);
@@ -779,15 +775,103 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 			goto out;
 	}
 
-	++wg->device_update_gen;
-
-	if (info->attrs[WGDEVICE_A_FWMARK]) {
-		struct wg_peer *peer;
-
-		wg->fwmark = nla_get_u32(info->attrs[WGDEVICE_A_FWMARK]);
-		list_for_each_entry(peer, &wg->peer_list, peer_list)
-			wg_socket_clear_peer_endpoint_src(peer);
+	if (info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]) {
+		if (nla_len(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]) !=
+		    HEADER_PROTECTION_KEY_SIZE) {
+			ret = -EINVAL;
+			goto out;
+		}
+		has_protection = memchr_inv(
+			nla_data(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]),
+			0, HEADER_PROTECTION_KEY_SIZE) != NULL;
+	} else {
+		has_protection = READ_ONCE(wg->header_protection.has_protection);
 	}
+
+	new_jc = info->attrs[WGDEVICE_A_JC] ?
+		nla_get_u16(info->attrs[WGDEVICE_A_JC]) : READ_ONCE(wg->jc);
+	new_jmin = info->attrs[WGDEVICE_A_JMIN] ?
+		nla_get_u16(info->attrs[WGDEVICE_A_JMIN]) : READ_ONCE(wg->jmin);
+	new_jmax = info->attrs[WGDEVICE_A_JMAX] ?
+		nla_get_u16(info->attrs[WGDEVICE_A_JMAX]) : READ_ONCE(wg->jmax);
+	if (new_jmin > new_jmax) {
+		net_dbg_ratelimited("%s: JMIN (%u) must not exceed JMAX (%u)\n",
+				    wg->dev->name, new_jmin, new_jmax);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	new_s1 = info->attrs[WGDEVICE_A_S1] ?
+		nla_get_u16(info->attrs[WGDEVICE_A_S1]) : READ_ONCE(wg->init_padding);
+	new_s2 = info->attrs[WGDEVICE_A_S2] ?
+		nla_get_u16(info->attrs[WGDEVICE_A_S2]) : READ_ONCE(wg->resp_padding);
+	new_s3 = info->attrs[WGDEVICE_A_S3] ?
+		nla_get_u16(info->attrs[WGDEVICE_A_S3]) : READ_ONCE(wg->cookie_padding);
+	new_s4 = info->attrs[WGDEVICE_A_S4] ?
+		nla_get_u16(info->attrs[WGDEVICE_A_S4]) : READ_ONCE(wg->transport_padding);
+
+	if (has_protection &&
+	    (new_s1 < HEADER_PROTECTION_NONCE_SIZE ||
+	     new_s2 < HEADER_PROTECTION_NONCE_SIZE ||
+	     new_s3 < HEADER_PROTECTION_NONCE_SIZE ||
+	     new_s4 < HEADER_PROTECTION_NONCE_SIZE)) {
+		net_dbg_ratelimited(
+			"%s: S1-S4 must be at least %d to use headerProtection\n",
+			wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	init_header = info->attrs[WGDEVICE_A_H1] ?
+		nla_get_u64(info->attrs[WGDEVICE_A_H1]) : READ_ONCE(wg->init_header);
+	resp_header = info->attrs[WGDEVICE_A_H2] ?
+		nla_get_u64(info->attrs[WGDEVICE_A_H2]) : READ_ONCE(wg->resp_header);
+	cookie_header = info->attrs[WGDEVICE_A_H3] ?
+		nla_get_u64(info->attrs[WGDEVICE_A_H3]) : READ_ONCE(wg->cookie_header);
+	transport_header = info->attrs[WGDEVICE_A_H4] ?
+		nla_get_u64(info->attrs[WGDEVICE_A_H4]) : READ_ONCE(wg->transport_header);
+
+	if (!u32_range_valid(init_header) || !u32_range_valid(resp_header) ||
+	    !u32_range_valid(cookie_header) || !u32_range_valid(transport_header)) {
+		net_dbg_ratelimited("%s: H1-H4 range low must not exceed high\n",
+				    wg->dev->name);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if ((info->attrs[WGDEVICE_A_H1] || info->attrs[WGDEVICE_A_H2] ||
+	     info->attrs[WGDEVICE_A_H3] || info->attrs[WGDEVICE_A_H4]) &&
+	    (u32_range_overlap(init_header, resp_header) ||
+	     u32_range_overlap(init_header, cookie_header) ||
+	     u32_range_overlap(init_header, transport_header) ||
+	     u32_range_overlap(resp_header, cookie_header) ||
+	     u32_range_overlap(resp_header, transport_header) ||
+	     u32_range_overlap(cookie_header, transport_header))) {
+		net_dbg_ratelimited("%s: H1-H4 must not overlap with others\n",
+				    wg->dev->name);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if ((info->attrs[WGDEVICE_A_CONTENT_PADDING_ADDITION] &&
+	     !u16_range_valid(nla_get_u32(info->attrs[WGDEVICE_A_CONTENT_PADDING_ADDITION]))) ||
+	    (info->attrs[WGDEVICE_A_REKEY_AFTER_TIME] &&
+	     !u16_range_valid(nla_get_u32(info->attrs[WGDEVICE_A_REKEY_AFTER_TIME]))) ||
+	    (info->attrs[WGDEVICE_A_REKEY_TIMEOUT] &&
+	     !u16_range_valid(nla_get_u32(info->attrs[WGDEVICE_A_REKEY_TIMEOUT]))) ||
+	    (info->attrs[WGDEVICE_A_REJECT_AFTER_TIME] &&
+	     !u16_range_valid(nla_get_u32(info->attrs[WGDEVICE_A_REJECT_AFTER_TIME]))) ||
+	    (info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT] &&
+	     !u16_range_valid(nla_get_u32(info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT]))) ||
+	    (info->attrs[WGDEVICE_A_MAX_HANDSHAKE_ATTEMPTS] &&
+	     !u16_range_valid(nla_get_u32(info->attrs[WGDEVICE_A_MAX_HANDSHAKE_ATTEMPTS])))) {
+		net_dbg_ratelimited("%s: u16 range low must not exceed high\n",
+				    wg->dev->name);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	++wg->device_update_gen;
 
 	if (info->attrs[WGDEVICE_A_LISTEN_PORT]) {
 		ret = set_port(wg,
@@ -796,118 +880,12 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 			goto out;
 	}
 
-	if (info->attrs[WGDEVICE_A_JC])
-		wg->jc = nla_get_u16(info->attrs[WGDEVICE_A_JC]);
+	if (info->attrs[WGDEVICE_A_FWMARK]) {
+		struct wg_peer *peer;
 
-	if (info->attrs[WGDEVICE_A_JMIN])
-		wg->jmin = nla_get_u16(info->attrs[WGDEVICE_A_JMIN]);
-
-	if (info->attrs[WGDEVICE_A_JMAX])
-		wg->jmax = nla_get_u16(info->attrs[WGDEVICE_A_JMAX]);
-
-	if (info->attrs[WGDEVICE_A_S1]) {
-		val16 = nla_get_u16(info->attrs[WGDEVICE_A_S1]);
-		if (has_protection && val16 < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited(
-				"%s: S1 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->init_padding = val16;
-	}
-
-	if (info->attrs[WGDEVICE_A_S2]) {
-		val16 = nla_get_u16(info->attrs[WGDEVICE_A_S2]);
-		if (has_protection && val16 < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited(
-				"%s: S2 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->resp_padding = val16;
-	}
-
-	if (info->attrs[WGDEVICE_A_S3]) {
-		val16 = nla_get_u16(info->attrs[WGDEVICE_A_S3]);
-		if (has_protection && val16 < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited(
-				"%s: S3 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->cookie_padding = val16;
-	}
-
-	if (info->attrs[WGDEVICE_A_S4]) {
-		val16 = nla_get_u16(info->attrs[WGDEVICE_A_S4]);
-		if (has_protection && val16 < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited(
-				"%s: S4 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->transport_padding = val16;
-	}
-
-	init_header = info->attrs[WGDEVICE_A_H1] ?
-		nla_get_u64(info->attrs[WGDEVICE_A_H1]) : wg->init_header;
-	resp_header = info->attrs[WGDEVICE_A_H2] ?
-		nla_get_u64(info->attrs[WGDEVICE_A_H2]) : wg->resp_header;
-	cookie_header = info->attrs[WGDEVICE_A_H3] ?
-		nla_get_u64(info->attrs[WGDEVICE_A_H3]) : wg->cookie_header;
-	transport_header = info->attrs[WGDEVICE_A_H4] ?
-		nla_get_u64(info->attrs[WGDEVICE_A_H4]) : wg->transport_header;
-
-	if (info->attrs[WGDEVICE_A_H1]) {
-		if (u32_range_overlap(init_header, resp_header) ||
-			u32_range_overlap(init_header, cookie_header) ||
-				u32_range_overlap(init_header, transport_header)) {
-			net_dbg_ratelimited("%s: H1 must not overlap with others\n",
-				wg->dev->name);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->init_header = init_header;
-	}
-
-	if (info->attrs[WGDEVICE_A_H2]) {
-		if (u32_range_overlap(resp_header, init_header) ||
-			u32_range_overlap(resp_header, cookie_header) ||
-				u32_range_overlap(resp_header, transport_header)) {
-			net_dbg_ratelimited("%s: H2 must not overlap with others\n",
-				wg->dev->name);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->resp_header = resp_header;
-	}
-
-	if (info->attrs[WGDEVICE_A_H3]) {
-		if (u32_range_overlap(cookie_header, init_header) ||
-			u32_range_overlap(cookie_header, resp_header) ||
-				u32_range_overlap(cookie_header, transport_header)) {
-			net_dbg_ratelimited("%s: H3 must not overlap with others\n",
-				wg->dev->name);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->cookie_header = cookie_header;
-	}
-
-	if (info->attrs[WGDEVICE_A_H4]) {
-		if (u32_range_overlap(transport_header, init_header) ||
-			u32_range_overlap(transport_header, resp_header) ||
-				u32_range_overlap(transport_header, cookie_header)) {
-			net_dbg_ratelimited("%s: H4 must not overlap with others\n",
-				wg->dev->name);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->transport_header = transport_header;
+		wg->fwmark = nla_get_u32(info->attrs[WGDEVICE_A_FWMARK]);
+		list_for_each_entry(peer, &wg->peer_list, peer_list)
+			wg_socket_clear_peer_endpoint_src(peer);
 	}
 
 	if (info->attrs[WGDEVICE_A_I1]) {
@@ -950,60 +928,75 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 		}
 	}
 
-	if (info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY] &&
-		nla_len(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY])
-			== HEADER_PROTECTION_KEY_SIZE) {
-		if (wg->init_padding < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited("%s: S1 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		if (wg->resp_padding < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited("%s: S2 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		if (wg->cookie_padding < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited("%s: S3 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		if (wg->transport_padding < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited("%s: S4 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
+	/* When clearing header protection, disable has_protection BEFORE lowering S1..S4 < 12. */
+	if (info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY] && !has_protection)
 		awg_header_protection_set_key(&wg->header_protection,
 			nla_data(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]));
+
+	if (info->attrs[WGDEVICE_A_JC])
+		WRITE_ONCE(wg->jc, new_jc);
+	if (info->attrs[WGDEVICE_A_JMIN])
+		WRITE_ONCE(wg->jmin, new_jmin);
+	if (info->attrs[WGDEVICE_A_JMAX])
+		WRITE_ONCE(wg->jmax, new_jmax);
+
+	if (info->attrs[WGDEVICE_A_S1])
+		WRITE_ONCE(wg->init_padding, new_s1);
+	if (info->attrs[WGDEVICE_A_S2])
+		WRITE_ONCE(wg->resp_padding, new_s2);
+	if (info->attrs[WGDEVICE_A_S3])
+		WRITE_ONCE(wg->cookie_padding, new_s3);
+	if (info->attrs[WGDEVICE_A_S4]) {
+		WRITE_ONCE(wg->transport_padding, new_s4);
+		WRITE_ONCE(wg->dev->needed_headroom,
+			   DATA_PACKET_HEAD_ROOM + min_t(u16, new_s4, 1024));
 	}
 
+	/* When enabling/rotating header protection, S1..S4 >= 12 are already committed above. */
+	if (info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY] && has_protection)
+		awg_header_protection_set_key(&wg->header_protection,
+			nla_data(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]));
+
+	if (info->attrs[WGDEVICE_A_H1])
+		WRITE_ONCE(wg->init_header, init_header);
+	if (info->attrs[WGDEVICE_A_H2])
+		WRITE_ONCE(wg->resp_header, resp_header);
+	if (info->attrs[WGDEVICE_A_H3])
+		WRITE_ONCE(wg->cookie_header, cookie_header);
+	if (info->attrs[WGDEVICE_A_H4])
+		WRITE_ONCE(wg->transport_header, transport_header);
+
 	if (info->attrs[WGDEVICE_A_CONTENT_PADDING_ADDITION])
-		wg->content_padding_addition = nla_get_u32(info->attrs[WGDEVICE_A_CONTENT_PADDING_ADDITION]);
+		WRITE_ONCE(wg->content_padding_addition,
+			   nla_get_u32(info->attrs[WGDEVICE_A_CONTENT_PADDING_ADDITION]));
 
 	if (info->attrs[WGDEVICE_A_REKEY_AFTER_TIME])
-		wg->rekey_after_time = nla_get_u32(info->attrs[WGDEVICE_A_REKEY_AFTER_TIME]);
+		WRITE_ONCE(wg->rekey_after_time,
+			   nla_get_u32(info->attrs[WGDEVICE_A_REKEY_AFTER_TIME]));
 
 	if (info->attrs[WGDEVICE_A_REKEY_TIMEOUT])
-		wg->rekey_timeout = nla_get_u32(info->attrs[WGDEVICE_A_REKEY_TIMEOUT]);
+		WRITE_ONCE(wg->rekey_timeout,
+			   nla_get_u32(info->attrs[WGDEVICE_A_REKEY_TIMEOUT]));
 
 	if (info->attrs[WGDEVICE_A_REJECT_AFTER_TIME])
-		wg->reject_after_time = nla_get_u32(info->attrs[WGDEVICE_A_REJECT_AFTER_TIME]);
+		WRITE_ONCE(wg->reject_after_time,
+			   nla_get_u32(info->attrs[WGDEVICE_A_REJECT_AFTER_TIME]));
 
 	if (info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT])
-		wg->keepalive_timeout = nla_get_u32(info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT]);
+		WRITE_ONCE(wg->keepalive_timeout,
+			   nla_get_u32(info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT]));
 
 	if (info->attrs[WGDEVICE_A_MAX_HANDSHAKE_ATTEMPTS])
-		wg->max_handshake_attempts = nla_get_u32(info->attrs[WGDEVICE_A_MAX_HANDSHAKE_ATTEMPTS]);
+		WRITE_ONCE(wg->max_handshake_attempts,
+			   nla_get_u32(info->attrs[WGDEVICE_A_MAX_HANDSHAKE_ATTEMPTS]));
 
 	if (info->attrs[WGDEVICE_A_RANDOM_TRAILERS])
-		wg->random_trailers = nla_get_u8(info->attrs[WGDEVICE_A_RANDOM_TRAILERS]);
+		WRITE_ONCE(wg->random_trailers,
+			   (bool)nla_get_u8(info->attrs[WGDEVICE_A_RANDOM_TRAILERS]));
 
 	if (info->attrs[WGDEVICE_A_DISABLE_COOKIES])
-		wg->disable_cookies = nla_get_u8(info->attrs[WGDEVICE_A_DISABLE_COOKIES]);
+		WRITE_ONCE(wg->disable_cookies,
+			   (bool)nla_get_u8(info->attrs[WGDEVICE_A_DISABLE_COOKIES]));
 
 	if (flags & WGDEVICE_F_REPLACE_PEERS)
 		wg_peer_remove_all(wg);
@@ -1067,6 +1060,9 @@ out_nodev:
 	if (info->attrs[WGDEVICE_A_PRIVATE_KEY])
 		memzero_explicit(nla_data(info->attrs[WGDEVICE_A_PRIVATE_KEY]),
 				 nla_len(info->attrs[WGDEVICE_A_PRIVATE_KEY]));
+	if (info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY])
+		memzero_explicit(nla_data(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]),
+				 nla_len(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]));
 	return ret;
 }
 

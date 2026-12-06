@@ -234,7 +234,8 @@ void wg_peer_put(struct wg_peer *peer)
 
 int __init wg_peer_init(void)
 {
-	peer_cache = KMEM_CACHE(wg_peer, 0);
+	peer_cache = kmem_cache_create("amneziawg_peer", sizeof(struct wg_peer),
+				       __alignof__(struct wg_peer), 0, NULL);
 	return peer_cache ? 0 : -ENOMEM;
 }
 
