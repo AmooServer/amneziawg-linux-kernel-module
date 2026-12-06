@@ -1,0 +1,18 @@
+[Unit]
+Description=AmooPG AmneziaWG Kernel Module Crash Guard
+DefaultDependencies=no
+RequiresMountsFor=/opt/amneziawg /var/lib/amneziawg
+After=local-fs.target systemd-modules-load.service
+Before=docker.service containerd.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/awg-node guard-start
+ExecStop=/usr/local/sbin/awg-node guard-stop
+TimeoutStartSec=30
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

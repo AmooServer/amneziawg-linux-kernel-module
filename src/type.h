@@ -2,6 +2,7 @@
 #define _WG_TYPE
 
 #include <linux/types.h>
+#include <linux/compiler.h>
 #include <linux/random.h>
 
 typedef u64 u32_range_t;
@@ -18,6 +19,10 @@ static inline u32 u32_range_hi(u32_range_t range) {
     return (u32)(range>>32);
 }
 
+static inline bool u32_range_valid(u32_range_t range) {
+    return u32_range_lo(range) <= u32_range_hi(range);
+}
+
 static inline bool u32_range_contains(u32_range_t range, u32 val) {
     return u32_range_lo(range) <= val && val <= u32_range_hi(range);
 }
@@ -31,7 +36,11 @@ static inline bool u32_range_overlap(u32_range_t left, u32_range_t right) {
 }
 
 static inline u32 u32_range_pick_one(u32_range_t range) {
-    return get_random_u32_inclusive(u32_range_lo(range), u32_range_hi(range));
+    u32 lo = u32_range_lo(range), hi = u32_range_hi(range);
+
+    if (unlikely(lo >= hi))
+        return lo;
+    return get_random_u32_inclusive(lo, hi);
 }
 
 typedef u32 u16_range_t;
@@ -48,6 +57,10 @@ static inline u16 u16_range_hi(u16_range_t range) {
     return (u16)(range>>16);
 }
 
+static inline bool u16_range_valid(u16_range_t range) {
+    return u16_range_lo(range) <= u16_range_hi(range);
+}
+
 static inline bool u16_range_contains(u16_range_t range, u16 val) {
     return u16_range_lo(range) <= val && val <= u16_range_hi(range);
 }
@@ -61,7 +74,11 @@ static inline bool u16_range_overlap(u16_range_t left, u16_range_t right) {
 }
 
 static inline u16 u16_range_pick_one(u16_range_t range) {
-    return get_random_u32_inclusive(u16_range_lo(range), u16_range_hi(range));
+    u16 lo = u16_range_lo(range), hi = u16_range_hi(range);
+
+    if (unlikely(lo >= hi))
+        return lo;
+    return get_random_u32_inclusive(lo, hi);
 }
 
 #endif // _WG_TYPE

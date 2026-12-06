@@ -173,7 +173,9 @@ int wg_ratelimiter_init(void)
 	if (++init_refcnt != 1)
 		goto out;
 
-	entry_cache = KMEM_CACHE(ratelimiter_entry, 0);
+	entry_cache = kmem_cache_create("amneziawg_ratelimiter_entry",
+					sizeof(struct ratelimiter_entry),
+					__alignof__(struct ratelimiter_entry), 0, NULL);
 	if (!entry_cache)
 		goto err;
 

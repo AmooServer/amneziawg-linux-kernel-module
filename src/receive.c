@@ -28,7 +28,7 @@ static void update_rx_stats(struct wg_peer *peer, size_t len)
 	peer->rx_bytes += len;
 }
 
-static inline __le32 awg_decoded_type(u8 data[4], u8 hash[4]) {
+static inline __le32 awg_decoded_type(const u8 data[4], const u8 hash[4]) {
 	u8 buf[4];
 	buf[0] = data[0] ^ hash[0];
 	buf[1] = data[1] ^ hash[1];
@@ -38,53 +38,60 @@ static inline __le32 awg_decoded_type(u8 data[4], u8 hash[4]) {
 }
 
 static inline size_t awg_determine_type_and_padding(struct sk_buff *skb,
-	struct wg_device *wg, u8 hash[4], u16 *res_padding, u32 *res_type)
+	struct wg_device *wg, bool protected, const u8 hash[4],
+	u16 *res_padding, u32 *res_type)
 {
+	static const u8 zero_hash[4] = { 0 };
+	const u8 *eff_hash;
 	void *ptr;
 	unsigned int expected_len;
 	u8 buf[4];
 	u16 padding;
-	bool random_trailers = wg->random_trailers;
+	bool random_trailers = READ_ONCE(wg->random_trailers);
 
-	padding = wg->init_padding;
+	padding = READ_ONCE(wg->init_padding);
+	eff_hash = (protected && padding >= HEADER_PROTECTION_NONCE_SIZE) ? hash : zero_hash;
 	expected_len = padding + sizeof(struct message_handshake_initiation);
 	if ((random_trailers ? skb->len >= expected_len : skb->len == expected_len) &&
 		(ptr = skb_header_pointer(skb, padding, sizeof(buf), buf)) != NULL &&
-		u32_range_contains(wg->init_header,
-			le32_to_cpu(awg_decoded_type(ptr, hash)))) {
+		u32_range_contains(READ_ONCE(wg->init_header),
+			le32_to_cpu(awg_decoded_type(ptr, eff_hash)))) {
 		*res_padding = padding;
 		*res_type = MESSAGE_HANDSHAKE_INITIATION;
 		return sizeof(struct message_handshake_initiation);
 	}
 
-	padding = wg->resp_padding;
+	padding = READ_ONCE(wg->resp_padding);
+	eff_hash = (protected && padding >= HEADER_PROTECTION_NONCE_SIZE) ? hash : zero_hash;
 	expected_len = padding + sizeof(struct message_handshake_response);
 	if ((random_trailers ? skb->len >= expected_len : skb->len == expected_len) &&
 		(ptr = skb_header_pointer(skb, padding, sizeof(buf), buf)) != NULL &&
-		u32_range_contains(wg->resp_header,
-			le32_to_cpu(awg_decoded_type(ptr, hash)))) {
+		u32_range_contains(READ_ONCE(wg->resp_header),
+			le32_to_cpu(awg_decoded_type(ptr, eff_hash)))) {
 		*res_padding = padding;
 		*res_type = MESSAGE_HANDSHAKE_RESPONSE;
 		return sizeof(struct message_handshake_response);
 	}
 
-	padding = wg->cookie_padding;
+	padding = READ_ONCE(wg->cookie_padding);
+	eff_hash = (protected && padding >= HEADER_PROTECTION_NONCE_SIZE) ? hash : zero_hash;
 	expected_len = padding + sizeof(struct message_handshake_cookie);
 	if ((random_trailers ? skb->len >= expected_len : skb->len == expected_len) &&
 		(ptr = skb_header_pointer(skb, padding, sizeof(buf), buf)) != NULL &&
-		u32_range_contains(wg->cookie_header, 
-			le32_to_cpu(awg_decoded_type(ptr, hash)))) {
+		u32_range_contains(READ_ONCE(wg->cookie_header),
+			le32_to_cpu(awg_decoded_type(ptr, eff_hash)))) {
 		*res_padding = padding;
 		*res_type = MESSAGE_HANDSHAKE_COOKIE;
 		return sizeof(struct message_handshake_cookie);
 	}
 
-	padding = wg->transport_padding;
+	padding = READ_ONCE(wg->transport_padding);
+	eff_hash = (protected && padding >= HEADER_PROTECTION_NONCE_SIZE) ? hash : zero_hash;
 	expected_len = padding + MESSAGE_MINIMUM_LENGTH;
 	if (skb->len >= expected_len &&
 		(ptr = skb_header_pointer(skb, padding, sizeof(buf), buf)) != NULL &&
-		u32_range_contains(wg->transport_header,
-			le32_to_cpu(awg_decoded_type(ptr, hash)))) {
+		u32_range_contains(READ_ONCE(wg->transport_header),
+			le32_to_cpu(awg_decoded_type(ptr, eff_hash)))) {
 		*res_padding = padding;
 		*res_type = MESSAGE_DATA;
 		return sizeof(struct message_data);
@@ -138,7 +145,7 @@ static int prepare_skb_header(struct sk_buff *skb, struct wg_device *wg)
 		/* Final len does not agree with calculated len */
 		return -EINVAL;
 
-	if (wg->header_protection.has_protection) {
+	if (READ_ONCE(wg->header_protection.has_protection)) {
 		ptr = skb_header_pointer(skb, 0, sizeof(buf), buf);
 		if (!ptr)
 			return -EINVAL;
@@ -150,7 +157,7 @@ static int prepare_skb_header(struct sk_buff *skb, struct wg_device *wg)
 		}
 	}
 
-	header_len = awg_determine_type_and_padding(skb, wg, hash, &padding, &type);
+	header_len = awg_determine_type_and_padding(skb, wg, protected, hash, &padding, &type);
 	if (unlikely(!header_len))
 		return -EINVAL;
 
@@ -165,8 +172,11 @@ static int prepare_skb_header(struct sk_buff *skb, struct wg_device *wg)
 		return -EINVAL;
 	__skb_pull(skb, data_offset + padding);
 
-	if (protected)
+	if (protected && padding >= HEADER_PROTECTION_NONCE_SIZE) {
+		if (unlikely(skb_ensure_writable(skb, header_len)))
+			return -ENOMEM;
 		chacha20_crypt(&state, skb->data, skb->data, header_len);
+	}
 
 	return 0;
 }

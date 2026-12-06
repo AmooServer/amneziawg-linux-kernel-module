@@ -239,60 +239,65 @@ void jp_tag_free(struct jp_tag* tag) {
 }
 
 void jp_spec_free(struct jp_spec *spec) {
-    kfree(spec->desc);
+    char *old_desc;
+    u8 *old_pkt;
+    struct jp_modifier *old_mods;
+
+    mutex_lock(&spec->lock);
+    old_desc = spec->desc;
+    old_pkt = spec->pkt;
+    old_mods = spec->mods;
     spec->desc = NULL;
-    kfree(spec->pkt);
     spec->pkt = NULL;
-    kfree(spec->mods);
     spec->mods = NULL;
-    spec->pkt_size = 0;
+    WRITE_ONCE(spec->pkt_size, 0);
     spec->mods_size = 0;
+    mutex_unlock(&spec->lock);
+
+    kfree(old_desc);
+    kfree(old_pkt);
+    kfree(old_mods);
 }
 
-int jp_spec_setup(struct jp_spec *spec, const char* str) {
+int jp_spec_setup(struct jp_spec *spec, const char *str) {
     int err = 0;
-    int pkt_size, mods_size;
+    int pkt_size = 0, mods_size = 0;
+    int built_pkt = 0, built_mods = 0;
     struct jp_tag *tag, *tmp;
-    struct jp_modifier *mod;
-    char* buf, *desc;
+    struct jp_modifier *new_mods = NULL, *old_mods;
+    char *buf = NULL, *new_desc = NULL, *old_desc;
+    u8 *new_pkt = NULL, *old_pkt;
     LIST_HEAD(head);
 
     if (str == NULL)
         return 0;
 
-    mutex_lock(&spec->lock);
-
-    kfree(spec->pkt);
-    kfree(spec->mods);
-    spec->pkt = NULL;
-    spec->mods = NULL;
-    spec->pkt_size = 0;
-    spec->mods_size = 0;
-
-    desc = kstrdup(str, GFP_KERNEL);
-    if (!desc) {
-        err = -ENOMEM;
-        goto error;
+    if (str[0] == '\0') {
+        jp_spec_free(spec);
+        return 0;
     }
 
-    buf = kstrdup(desc, GFP_KERNEL);
+    new_desc = kstrdup(str, GFP_KERNEL);
+    if (!new_desc) {
+        err = -ENOMEM;
+        goto out_tmp;
+    }
+
+    buf = kstrdup(new_desc, GFP_KERNEL);
     if (!buf) {
         err = -ENOMEM;
-        goto error;
+        goto out_tmp;
     }
 
     err = jp_parse_tags(buf, &head);
     if (err)
-        goto error;
-
-    pkt_size = 0;
-    mods_size = 0;
+        goto out_tmp;
 
     list_for_each_entry(tag, &head, head) {
         if (tag->pkt_size < 0 ||
             tag->pkt_size > JP_MAX_PACKET_SIZE - pkt_size) {
             err = -EINVAL;
-            goto error;
+            goto out_tmp;
         }
         pkt_size += tag->pkt_size;
 
@@ -300,35 +305,59 @@ int jp_spec_setup(struct jp_spec *spec, const char* str) {
             ++mods_size;
     }
 
-    spec->pkt = kzalloc(pkt_size, GFP_KERNEL);
-    spec->mods = kzalloc(mods_size * sizeof(*spec->mods), GFP_KERNEL);
-    if (!spec->pkt || !spec->mods) {
+    if (pkt_size <= 0) {
+        err = -EINVAL;
+        goto out_tmp;
+    }
+
+    new_pkt = kzalloc(pkt_size, GFP_KERNEL);
+    if (!new_pkt) {
         err = -ENOMEM;
-        goto error;
+        goto out_tmp;
+    }
+
+    if (mods_size > 0) {
+        new_mods = kcalloc(mods_size, sizeof(*new_mods), GFP_KERNEL);
+        if (!new_mods) {
+            err = -ENOMEM;
+            goto out_tmp;
+        }
     }
 
     list_for_each_entry_reverse(tag, &head, head) {
-        if (tag->pkt) {
-            memcpy(spec->pkt + spec->pkt_size, tag->pkt, tag->pkt_size);
-        }
+        if (tag->pkt)
+            memcpy(new_pkt + built_pkt, tag->pkt, tag->pkt_size);
 
         if (tag->func) {
-            mod = spec->mods + spec->mods_size;
-            mod->func = tag->func;
-            mod->buf = spec->pkt + spec->pkt_size;
-            mod->buf_len = tag->pkt_size;
-            
-            spec->mods_size++;
+            new_mods[built_mods].func = tag->func;
+            new_mods[built_mods].buf = (char *)(new_pkt + built_pkt);
+            new_mods[built_mods].buf_len = tag->pkt_size;
+            ++built_mods;
         }
 
-        spec->pkt_size += tag->pkt_size;
+        built_pkt += tag->pkt_size;
     }
 
-    kfree(spec->desc);
-    spec->desc = desc;
-
-error:
+    mutex_lock(&spec->lock);
+    old_desc = spec->desc;
+    old_pkt = spec->pkt;
+    old_mods = spec->mods;
+    spec->desc = new_desc;
+    spec->pkt = new_pkt;
+    spec->mods = new_mods;
+    spec->mods_size = built_mods;
+    WRITE_ONCE(spec->pkt_size, built_pkt);
     mutex_unlock(&spec->lock);
+
+    new_desc = NULL;
+    new_pkt = NULL;
+    new_mods = NULL;
+
+    kfree(old_desc);
+    kfree(old_pkt);
+    kfree(old_mods);
+
+out_tmp:
     list_for_each_entry_safe(tag, tmp, &head, head) {
         jp_tag_free(tag);
         list_del(&tag->head);
@@ -336,8 +365,9 @@ error:
     }
 
     kfree(buf);
-    if (err)
-        kfree(desc);
+    kfree(new_desc);
+    kfree(new_pkt);
+    kfree(new_mods);
     return err;
 }
 

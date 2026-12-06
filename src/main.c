@@ -14,8 +14,13 @@
 
 #include <linux/init.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <net/genetlink.h>
 #include <net/rtnetlink.h>
+
+static bool enabled = true;
+module_param(enabled, bool, 0644);
+MODULE_PARM_DESC(enabled, "Allow AmooPG node to select kernel AmneziaWG engine (Y/N)");
 
 static int __init wg_mod_init(void)
 {
