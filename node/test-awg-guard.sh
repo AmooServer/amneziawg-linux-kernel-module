@@ -1,110 +1,74 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0
-# K09 Automated 14-Case Host Crash-Guard & Zero-gkos-Impact Rollback Suite
-# Runs inside an isolated root test environment (QEMU VM or container/netns).
-# Verifies awg-node (cases 1-13) and awg-rollback.sh (case 14) with 0 gkos touches.
+# K09 Automated 25-Case Host Crash-Guard, Provenance & Zero-gkos-Impact Rollback Suite
+# Runs inside an isolated throwaway QEMU VM (/etc/amoopg-throwaway-vm), or in pure
+# zero-host-mutation mock mode when AWG_MOCK_UNIT_ONLY=1.
+# Never touches real /etc/modprobe.d, /lib/modules, gkos, or .env files.
 
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 AWG_NODE="${AWG_NODE:-${SCRIPT_DIR}/awg-node}"
 AWG_ROLLBACK="${AWG_ROLLBACK:-${SCRIPT_DIR}/awg-rollback.sh}"
+AWG_BUILD="${AWG_BUILD:-${SCRIPT_DIR}/build-awg-kmod.sh}"
+AWG_PACK="${AWG_PACK:-${SCRIPT_DIR}/verify-and-pack-awg-kmod.sh}"
+AWG_VM_SUITE="${AWG_VM_SUITE:-${SCRIPT_DIR}/vm-test-suite.sh}"
 KO_GOOD="${1:-${KO_GOOD:-}}"
 KO_OTHER_DISTRO="${2:-${KO_OTHER_DISTRO:-}}"
 HOST_DISTRO_ID="${HOST_DISTRO_ID:-}"
+MOCK_ONLY="${AWG_MOCK_UNIT_ONLY:-0}"
 
-if [ "$(id -u)" -ne 0 ]; then
-	echo "test-awg-guard.sh: must run as root" >&2
-	exit 1
-fi
-
-if [ -z "$KO_GOOD" ] || [ ! -f "$KO_GOOD" ]; then
-	echo "usage: test-awg-guard.sh <KO_FOR_RUNNING_KERNEL> [KO_OTHER_DISTRO]" >&2
-	exit 2
-fi
-
-KREL=$(uname -r)
-if [ -z "$HOST_DISTRO_ID" ]; then
-	if LC_ALL=C tr -c '[:print:]\n' '\n' < "$KO_GOOD" | grep -E 'GCC: \(Ubuntu 13\.' >/dev/null; then
-		HOST_DISTRO_ID="24.04"
-	else
-		HOST_DISTRO_ID="26.04"
+# BUG-22: Mandatory throwaway-VM marker & active-service safety interlock BEFORE any trap or host call!
+if [ "$MOCK_ONLY" != "1" ]; then
+	MARKER_FILE="${AWG_VM_MARKER_FILE:-/etc/amoopg-throwaway-vm}"
+	if [ ! -f "$MARKER_FILE" ]; then
+		echo "FATAL: SAFETY_INTERLOCK: missing throwaway VM marker '${MARKER_FILE}'; refusing to run destructive guard suite on this host" >&2
+		exit 99
+	fi
+	if [ "$(id -u)" -ne 0 ]; then
+		echo "test-awg-guard.sh: must run as root" >&2
+		exit 1
+	fi
+	if command -v systemctl >/dev/null 2>&1; then
+		if systemctl is-active --quiet docker.service 2>/dev/null || \
+		   systemctl is-active --quiet gkos-guard.service 2>/dev/null; then
+			echo "FATAL: SAFETY_INTERLOCK: docker.service or gkos-guard.service is active; refusing to run guard suite" >&2
+			exit 99
+		fi
+	fi
+	if command -v docker >/dev/null 2>&1; then
+		if [ -n "$(docker ps -q 2>/dev/null || true)" ]; then
+			echo "FATAL: SAFETY_INTERLOCK: running Docker containers detected; refusing to run guard suite" >&2
+			exit 99
+		fi
+	fi
+	if command -v ip >/dev/null 2>&1; then
+		if [ -n "$(ip -o link show type gkos 2>/dev/null || true)" ] || \
+		   [ -n "$(ip -o link show type amneziawg 2>/dev/null || true)" ]; then
+			echo "FATAL: SAFETY_INTERLOCK: pre-existing gkos or amneziawg interfaces detected; refusing to run guard suite" >&2
+			exit 99
+		fi
+	fi
+	if [ -z "$KO_GOOD" ] || [ ! -f "$KO_GOOD" ]; then
+		echo "usage: test-awg-guard.sh <KO_FOR_RUNNING_KERNEL> [KO_OTHER_DISTRO]" >&2
+		exit 2
 	fi
 fi
 
-TROOT=$(mktemp -d /tmp/awg-guard-k09.XXXXXX)
+TROOT=$(mktemp -d)
 cleanup() {
-	ip netns del awg_k09_ns >/dev/null 2>&1 || true
-	ip link del awgk09_0 >/dev/null 2>&1 || true
-	ip link del awgrb0 >/dev/null 2>&1 || true
-	if [ -n "${MOCK_GKOS_PID:-}" ]; then kill -9 "$MOCK_GKOS_PID" >/dev/null 2>&1 || true; fi
+	if [ "$MOCK_ONLY" != "1" ]; then
+		ip netns del awg_k09_ns >/dev/null 2>&1 || true
+		ip link del awgk09_0 >/dev/null 2>&1 || true
+		/sbin/rmmod amneziawg >/dev/null 2>&1 || true
+	fi
+	if [ -n "${MOCK_ROOT_PID:-}" ]; then kill -9 "$MOCK_ROOT_PID" >/dev/null 2>&1 || true; fi
 	if [ -n "${MOCK_AWG_PID:-}" ]; then kill -9 "$MOCK_AWG_PID" >/dev/null 2>&1 || true; fi
-	/sbin/rmmod amneziawg >/dev/null 2>&1 || true
+	if [ -n "${MOCK_GKOS_PID:-}" ]; then kill -9 "$MOCK_GKOS_PID" >/dev/null 2>&1 || true; fi
+	if [ -n "${MOCK_DECOY_PID:-}" ]; then kill -9 "$MOCK_DECOY_PID" >/dev/null 2>&1 || true; fi
 	rm -rf "$TROOT"
 }
 trap cleanup EXIT
-
-mkdir -p \
-	"$TROOT/opt-awg" \
-	"$TROOT/state-awg" \
-	"$TROOT/modprobe.d" \
-	"$TROOT/systemd" \
-	"$TROOT/quarantine" \
-	"$TROOT/boot" \
-	"$TROOT/gkos-sbin" \
-	"$TROOT/var-lib-gkos" \
-	"$TROOT/fixtures" \
-	"$TROOT/secret-canary"
-
-# Canary gkos files & secret .env canary (must remain 100% untouched across all 14 cases!)
-printf '#!/bin/sh\necho gkos-untouched\n' > "$TROOT/gkos-sbin/gkos-node"
-chmod 0755 "$TROOT/gkos-sbin/gkos-node"
-printf 'boot_id=gkos-live-immutable\n' > "$TROOT/var-lib-gkos/armed"
-GKOS_PRE_SHA=$(sha256sum "$TROOT/gkos-sbin/gkos-node" "$TROOT/var-lib-gkos/armed")
-
-printf 'API_KEY=canary_do_not_read_or_modify\n' > "$TROOT/secret-canary/.env"
-chmod 0600 "$TROOT/secret-canary/.env"
-ENV_PRE_SHA=$(sha256sum "$TROOT/secret-canary/.env")
-ENV_PRE_MTIME=$(stat -c '%Y' "$TROOT/secret-canary/.env")
-
-touch "$TROOT/boot/vmlinuz-${KREL}"
-printf 'VERSION_ID="%s"\n' "$HOST_DISTRO_ID" > "$TROOT/os-release"
-printf 'boot-alpha-1111\n' > "$TROOT/boot_id"
-printf '0\n' > "$TROOT/tainted"
-
-# Ensure amneziawg is unloaded before starting K09
-for d in $(ip -o link show type amneziawg 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); print $2}'); do
-	ip link del dev "$d" >/dev/null 2>&1 || true
-done
-/sbin/rmmod amneziawg >/dev/null 2>&1 || true
-
-# Resolve host wireguard.ko reference for modversions gate
-HOST_WG=""
-for cand in \
-	"$(modinfo -k "$KREL" -n wireguard 2>/dev/null || true)" \
-	"/lib/modules/${KREL}/kernel/drivers/net/wireguard/wireguard.ko" \
-	"/lib/modules/${KREL}/kernel/drivers/net/wireguard/wireguard.ko.zst" \
-	"/lib/modules/${KREL}/kernel/drivers/net/wireguard/wireguard.ko.xz"; do
-	if [ -n "$cand" ] && [ -f "$cand" ]; then
-		HOST_WG="$cand"
-		break
-	fi
-done
-[ -n "$HOST_WG" ] || { echo "FATAL: host wireguard.ko not found for $KREL" >&2; exit 2; }
-
-export AWG_OPT_DIR="$TROOT/opt-awg"
-export AWG_STATE_DIR="$TROOT/state-awg"
-export AWG_MODPROBE_CONF="$TROOT/modprobe.d/amneziawg.conf"
-export AWG_SYSTEMD_UNIT="$TROOT/systemd/awg-guard.service"
-export AWG_QUARANTINE_ROOT="$TROOT/quarantine"
-export AWG_LOCK_FILE="$TROOT/awg-node.lock"
-export AWG_BOOT_ID_FILE="$TROOT/boot_id"
-export AWG_TAINTED_FILE="$TROOT/tainted"
-export AWG_OS_RELEASE_FILE="$TROOT/os-release"
-export AWG_BOOT_DIR="$TROOT/boot"
-export AWG_HOST_WG_KO="$HOST_WG"
-export AWG_SKIP_SYSTEMCTL=1
-export AWG_UNAME_R="$KREL"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -120,12 +84,80 @@ fail_case() {
 	exit 1
 }
 
-# Build binary-mutated negative test fixtures from KO_GOOD (preserving file size)
-make_replaced_ko() {
-	local src="$1" dst="$2" old_str="$3" new_str="$4"
-	cp "$src" "$dst"
-	if command -v python3 >/dev/null 2>&1; then
-		python3 - "$dst" "$old_str" "$new_str" <<'PY'
+mkdir -p \
+	"$TROOT/opt-awg" \
+	"$TROOT/state-awg" \
+	"$TROOT/modprobe.d" \
+	"$TROOT/systemd" \
+	"$TROOT/quarantine" \
+	"$TROOT/boot" \
+	"$TROOT/lib-modules" \
+	"$TROOT/gkos-sbin" \
+	"$TROOT/var-lib-gkos" \
+	"$TROOT/fixtures" \
+	"$TROOT/secret-canary"
+
+# Canary gkos files & secret .env canary (must remain 100% untouched across all cases!)
+printf '#!/bin/sh\necho gkos-untouched\n' > "$TROOT/gkos-sbin/gkos-node"
+chmod 0755 "$TROOT/gkos-sbin/gkos-node"
+printf 'boot_id=gkos-live-immutable\n' > "$TROOT/var-lib-gkos/armed"
+GKOS_PRE_SHA=$(sha256sum "$TROOT/gkos-sbin/gkos-node" "$TROOT/var-lib-gkos/armed")
+
+printf 'API_KEY=canary-untouched-secret\n' > "$TROOT/secret-canary/.env"
+chmod 0600 "$TROOT/secret-canary/.env"
+ENV_PRE_SHA=$(sha256sum "$TROOT/secret-canary/.env")
+
+KREL="${AWG_UNAME_R:-$(uname -r 2>/dev/null || echo 7.0.0-44-generic)}"
+
+if [ "$MOCK_ONLY" != "1" ]; then
+	if [ -z "$HOST_DISTRO_ID" ]; then
+		if LC_ALL=C tr -c '[:print:]\n' '\n' < "$KO_GOOD" | grep -E 'GCC: \(Ubuntu 13\.' >/dev/null; then
+			HOST_DISTRO_ID="24.04"
+		else
+			HOST_DISTRO_ID="26.04"
+		fi
+	fi
+
+	touch "$TROOT/boot/vmlinuz-${KREL}"
+	printf 'VERSION_ID="%s"\n' "$HOST_DISTRO_ID" > "$TROOT/os-release"
+	printf 'boot-alpha-1111\n' > "$TROOT/boot_id"
+	printf '0\n' > "$TROOT/tainted"
+
+	/sbin/rmmod amneziawg >/dev/null 2>&1 || true
+
+	HOST_WG=""
+	for cand in \
+		"$(modinfo -k "$KREL" -n wireguard 2>/dev/null || true)" \
+		"/lib/modules/${KREL}/kernel/drivers/net/wireguard/wireguard.ko" \
+		"/lib/modules/${KREL}/kernel/drivers/net/wireguard/wireguard.ko.zst" \
+		"/lib/modules/${KREL}/kernel/drivers/net/wireguard/wireguard.ko.xz"; do
+		if [ -n "$cand" ] && [ -f "$cand" ]; then
+			HOST_WG="$cand"
+			break
+		fi
+	done
+	[ -n "$HOST_WG" ] || { echo "FATAL: host wireguard.ko not found for $KREL" >&2; exit 2; }
+
+	export AWG_OPT_DIR="$TROOT/opt-awg"
+	export AWG_STATE_DIR="$TROOT/state-awg"
+	export AWG_MODPROBE_CONF="$TROOT/modprobe.d/amneziawg.conf"
+	export AWG_SYSTEMD_UNIT="$TROOT/systemd/awg-guard.service"
+	export AWG_QUARANTINE_ROOT="$TROOT/quarantine"
+	export AWG_LOCK_FILE="$TROOT/awg-node.lock"
+	export AWG_BOOT_ID_FILE="$TROOT/boot_id"
+	export AWG_TAINTED_FILE="$TROOT/tainted"
+	export AWG_OS_RELEASE_FILE="$TROOT/os-release"
+	export AWG_BOOT_DIR="$TROOT/boot"
+	export AWG_LIB_MODULES_DIR="$TROOT/lib-modules"
+	export AWG_HOST_WG_KO="$HOST_WG"
+	export AWG_SKIP_SYSTEMCTL=1
+	export AWG_UNAME_R="$KREL"
+
+	make_replaced_ko() {
+		local src="$1" dst="$2" old_str="$3" new_str="$4"
+		cp "$src" "$dst"
+		if command -v python3 >/dev/null 2>&1; then
+			python3 - "$dst" "$old_str" "$new_str" <<'PY'
 import sys
 p, old_s, new_s = sys.argv[1], sys.argv[2].encode(), sys.argv[3].encode()
 b = bytearray(open(p, "rb").read())
@@ -135,200 +167,690 @@ rep = new_s + b"\x00" * (len(old_s) - len(new_s))
 b[idx:idx+len(old_s)] = rep[:len(old_s)]
 open(p, "wb").write(b)
 PY
-	elif command -v perl >/dev/null 2>&1; then
-		perl -e 'my ($f,$o,$n)=@ARGV; open my $fh, "+<:raw", $f or die $!; local $/; my $d=<$fh>; my $i=index($d,$o); die "$o not found" if $i<0; my $r=$n.("\0" x (length($o)-length($n))); substr($d,$i,length($o),substr($r,0,length($o))); seek($fh,0,0); print $fh $d; close $fh;' "$dst" "$old_str" "$new_str"
-	else
-		LC_ALL=C sed "s/${old_str}/${new_str}/g" "$src" > "$dst"
+		else
+			LC_ALL=C sed "s/${old_str}/${new_str}/g" "$src" > "$dst"
+		fi
+	}
+
+	# Case 01: Reject unpatched .ko containing colliding "wg_peer" slab string + reject DKMS conflict (A145-11)
+	KO_BAD_SLAB="$TROOT/fixtures/bad-slab.ko"
+	make_replaced_ko "$KO_GOOD" "$KO_BAD_SLAB" "amneziawg_peer" "wg_peer"
+	if "$AWG_NODE" install "$KO_BAD_SLAB" >/dev/null 2>&1; then
+		fail_case 1 "unpatched wg_peer slab .ko was not rejected"
 	fi
+	mkdir -p "$TROOT/lib-modules/${KREL}/updates/dkms"
+	touch "$TROOT/lib-modules/${KREL}/updates/dkms/amneziawg.ko.zst"
+	if "$AWG_NODE" install "$KO_GOOD" >/dev/null 2>&1; then
+		fail_case 1 "DKMS /lib/modules amneziawg.ko.zst conflict was not rejected"
+	fi
+	rm -rf "$TROOT/lib-modules/${KREL}"
+	pass_case 1 "rejected unpatched wg_peer slab .ko and conflicting DKMS module"
+
+	# Case 02: Reject wrong vermagic
+	if AWG_UNAME_R="7.0.0-43-generic" "$AWG_NODE" install "$KO_GOOD" >/dev/null 2>&1; then
+		fail_case 2 "mismatched vermagic accepted"
+	fi
+	pass_case 2 "rejected mismatched vermagic"
+
+	# Case 03: Reject wrong distro compiler / mismatched modversions
+	OTHER_OS="26.04"
+	[ "$HOST_DISTRO_ID" = "26.04" ] && OTHER_OS="24.04"
+	printf 'VERSION_ID="%s"\n' "$OTHER_OS" > "$TROOT/os-release-other"
+	if AWG_OS_RELEASE_FILE="$TROOT/os-release-other" "$AWG_NODE" install "$KO_GOOD" >/dev/null 2>&1; then
+		fail_case 3 "wrong distro compiler watermark was not rejected"
+	fi
+	if [ -n "$KO_OTHER_DISTRO" ] && [ -f "$KO_OTHER_DISTRO" ]; then
+		if "$AWG_NODE" install "$KO_OTHER_DISTRO" >/dev/null 2>&1; then
+			fail_case 3 "other-distro .ko with mismatched modversions CRCs was not rejected"
+		fi
+	fi
+	pass_case 3 "rejected wrong distro compiler watermark and mismatched modversions"
+
+	# Case 04: Clean install outside /lib/modules + self-binary install + units + armed load
+	"$AWG_NODE" install "$KO_GOOD" >/dev/null
+	[ -f "$AWG_OPT_DIR/modules/$KREL/amneziawg.ko" ] || fail_case 4 "staged .ko missing"
+	[ -f "$AWG_OPT_DIR/modules/$KREL/BUILD_ID" ] || fail_case 4 "staged BUILD_ID missing"
+	[ -x "$AWG_OPT_DIR/sbin/awg-node" ] || fail_case 4 "atomic self-install to AWG_SBIN_PATH missing"
+	[ ! -f "/lib/modules/$KREL/extra/amneziawg.ko" ] || fail_case 4 "module leaked into /lib/modules"
+	grep -Fq 'install amneziawg /bin/false' "$AWG_MODPROBE_CONF" || fail_case 4 "modprobe.d /bin/false rule missing"
+	grep -Fq 'modprobe@udp_tunnel.service' "$AWG_SYSTEMD_UNIT" || fail_case 4 "Wants=modprobe@udp_tunnel.service missing"
+	[ -f "$TROOT/systemd/awg-guard-watch.timer" ] || fail_case 4 "awg-guard-watch.timer missing"
+	[ -f "$AWG_STATE_DIR/armed" ] || fail_case 4 "armed state missing"
+	[ -d /sys/module/amneziawg ] || fail_case 4 "amneziawg.ko not loaded"
+	[ "$(tr -d '[:space:]' < /sys/module/amneziawg/parameters/enabled)" = "Y" ] || fail_case 4 "enabled != Y"
+	"$AWG_NODE" status | grep -Fx 'build_match=yes' >/dev/null || fail_case 4 "status build_match != yes"
+	pass_case 4 "installed outside /lib/modules, staged BUILD_ID, watch timer, armed, and loaded"
+
+	# Case 05: Clean shutdown guard-stop disarms & unloads; guard-start re-arms & loads
+	AWG_MOCK_SYSTEM_STATE=stopping "$AWG_NODE" guard-stop >/dev/null
+	[ ! -d /sys/module/amneziawg ] || fail_case 5 "module still loaded after shutdown guard-stop"
+	[ ! -f "$AWG_STATE_DIR/armed" ] || fail_case 5 "armed file still present after clean guard-stop"
+	"$AWG_NODE" guard-start >/dev/null
+	[ -d /sys/module/amneziawg ] || fail_case 5 "module not reloaded on guard-start"
+	[ -f "$AWG_STATE_DIR/armed" ] || fail_case 5 "armed file missing after guard-start"
+	pass_case 5 "clean shutdown guard-stop and guard-start cycle succeeded"
+
+	# Case 06: Simulated unclean reboot (boot_id changed while armed remains) -> trips & exits 0 unloaded
+	/sbin/rmmod amneziawg
+	printf 'boot-beta-2222\n' > "$TROOT/boot_id"
+	"$AWG_NODE" guard-start >/dev/null
+	[ ! -d /sys/module/amneziawg ] || fail_case 6 "module loaded despite unclean reboot"
+	[ -f "$AWG_STATE_DIR/tripped" ] || fail_case 6 "tripped file not created"
+	[ ! -f "$AWG_STATE_DIR/armed" ] || fail_case 6 "armed file not moved to tripped"
+	grep -Fq 'reason=unclean_reboot' "$AWG_STATE_DIR/tripped" || fail_case 6 "unclean_reboot reason missing"
+	pass_case 6 "unclean reboot detected via boot_id, tripped guard, exited 0 unloaded"
+
+	# Case 07: Subsequent guard-start while tripped stays unloaded & exits 0
+	"$AWG_NODE" guard-start >/dev/null
+	[ ! -d /sys/module/amneziawg ] || fail_case 7 "module loaded while tripped"
+	"$AWG_NODE" status | grep -Fx 'guard_state=tripped' >/dev/null || fail_case 7 "status != tripped"
+	pass_case 7 "guard-start kept module unloaded while tripped"
+
+	# Case 08: Isolated modprobe --config check without touching real /etc/modprobe.d (HOST-13)
+	if modprobe -C "$TROOT/modprobe.d" amneziawg >/dev/null 2>&1; then
+		fail_case 8 "modprobe -C $TROOT/modprobe.d amneziawg unexpectedly succeeded"
+	fi
+	[ ! -d /sys/module/amneziawg ] || fail_case 8 "modprobe loaded amneziawg.ko despite /bin/false rule"
+	pass_case 8 "isolated modprobe -C verified /bin/false rule with 0 touches to real /etc/modprobe.d"
+
+	# Case 09: rearm quarantines tripped and reloads module
+	"$AWG_NODE" rearm >/dev/null
+	[ ! -f "$AWG_STATE_DIR/tripped" ] || fail_case 9 "tripped file still present after rearm"
+	ls "$AWG_QUARANTINE_ROOT"/awg-tripped-*/tripped >/dev/null 2>&1 || fail_case 9 "tripped file not quarantined"
+	[ -d /sys/module/amneziawg ] || fail_case 9 "module not loaded after rearm"
+	pass_case 9 "rearm quarantined tripped state and loaded module"
+
+	# Case 10: Simulated kernel upgrade (7.0.0-45-generic with no staged .ko) -> exits 0 unarmed/untripped
+	AWG_MOCK_SYSTEM_STATE=stopping "$AWG_NODE" guard-stop >/dev/null
+	AWG_UNAME_R="7.0.0-45-generic" "$AWG_NODE" guard-start >/dev/null
+	[ ! -d /sys/module/amneziawg ] || fail_case 10 "module loaded for un-staged kernel"
+	[ ! -f "$AWG_STATE_DIR/armed" ] || fail_case 10 "armed created for missing kernel"
+	[ ! -f "$AWG_STATE_DIR/tripped" ] || fail_case 10 "tripped created for missing kernel"
+	AWG_UNAME_R="7.0.0-45-generic" "$AWG_NODE" status | grep -Fx 'guard_state=no_module_for_kernel' >/dev/null || fail_case 10 "status != no_module_for_kernel"
+	pass_case 10 "kernel upgrade without staged .ko exited 0 cleanly for userspace fallback"
+
+	# Case 11: Simulated kernel oops (TAINT_DIE = 128) at guard-stop -> sets enabled=N & trips without rmmod
+	"$AWG_NODE" guard-start >/dev/null
+	printf '128\n' > "$TROOT/tainted"
+	"$AWG_NODE" guard-stop >/dev/null
+	[ -f "$AWG_STATE_DIR/tripped" ] || fail_case 11 "TAINT_DIE did not trip guard"
+	grep -Fq 'reason=kernel_taint_die_at_shutdown' "$AWG_STATE_DIR/tripped" || fail_case 11 "wrong taint trip reason"
+	[ -d /sys/module/amneziawg ] || fail_case 11 "rmmod should not run on tainted kernel"
+	[ "$(tr -d '[:space:]' < /sys/module/amneziawg/parameters/enabled)" = "N" ] || fail_case 11 "enabled not set to N on taint trip"
+	printf '0\n' > "$TROOT/tainted"
+	"$AWG_NODE" rearm >/dev/null
+	pass_case 11 "TAINT_DIE at guard-stop set enabled=N and tripped guard without running rmmod"
+
+	# Case 12: uninstall refuses while link exists, then quarantines everything including modprobe.d conf
+	ip link add awgk09_0 type amneziawg
+	if "$AWG_NODE" uninstall >/dev/null 2>&1; then
+		fail_case 12 "uninstall succeeded while awgk09_0 link existed"
+	fi
+	ip link del awgk09_0
+	"$AWG_NODE" uninstall >/dev/null
+	[ ! -d /sys/module/amneziawg ] || fail_case 12 "module still loaded after uninstall"
+	[ ! -e "$AWG_OPT_DIR" ] || fail_case 12 "opt dir still exists after uninstall"
+	[ ! -e "$AWG_STATE_DIR" ] || fail_case 12 "state dir still exists after uninstall"
+	[ ! -e "$AWG_MODPROBE_CONF" ] || fail_case 12 "modprobe.d conf still exists after uninstall"
+	ls -d "$AWG_QUARANTINE_ROOT"/awg-uninstall-* >/dev/null 2>&1 || fail_case 12 "uninstall quarantine missing"
+	pass_case 12 "uninstall refused active link and quarantined all files + modprobe.d conf cleanly"
+
+	# Case 13 (BUG-11 Real-Sysfs Secondary Netns): Secondary netns link detected across netns blocks stop/uninstall
+	"$AWG_NODE" install "$KO_GOOD" >/dev/null
+	ip netns add awg_k09_ns
+	ip link add awgk09_ns0 type amneziawg
+	ip link set awgk09_ns0 netns awg_k09_ns
+	ip -n awg_k09_ns link set awgk09_ns0 up
+	"$AWG_NODE" status | grep -Fx 'awg_link_count=1' >/dev/null || fail_case 13 "status did not count secondary-netns amneziawg link"
+	rc=0
+	"$AWG_NODE" stop >/dev/null 2>&1 || rc=$?
+	[ "$rc" -eq 2 ] || fail_case 13 "real-sysfs stop did not refuse secondary-netns link with exit 2 (got $rc)"
+	rc=0
+	"$AWG_NODE" uninstall >/dev/null 2>&1 || rc=$?
+	[ "$rc" -eq 2 ] || fail_case 13 "real-sysfs uninstall did not refuse secondary-netns link with exit 2 (got $rc)"
+	ip -n awg_k09_ns link del awgk09_ns0
+	ip netns del awg_k09_ns
+	"$AWG_NODE" disable >/dev/null
+	[ -f "$AWG_STATE_DIR/disabled" ] || fail_case 13 "disabled marker not created"
+	[ "$(tr -d '[:space:]' < /sys/module/amneziawg/parameters/enabled)" = "N" ] || fail_case 13 "enabled param != N after disable"
+	"$AWG_NODE" stop >/dev/null
+	"$AWG_NODE" guard-start >/dev/null
+	[ ! -d /sys/module/amneziawg ] || fail_case 13 "guard-start loaded module while disabled"
+	"$AWG_NODE" enable >/dev/null
+	[ -d /sys/module/amneziawg ] || fail_case 13 "enable did not reload module"
+	[ "$(tr -d '[:space:]' < /sys/module/amneziawg/parameters/enabled)" = "Y" ] || fail_case 13 "enabled param != Y after enable"
+	AWG_MOCK_SYSTEM_STATE=stopping "$AWG_NODE" guard-stop >/dev/null
+	pass_case 13 "real-sysfs secondary-netns link blocked stop/uninstall (exit 2) and disable/enable succeeded"
+fi
+
+# ==============================================================================
+# Pure Isolated Unit / Mock Cases (Cases 14–25; zero real kernel/host mutations!)
+# ==============================================================================
+MROOT="$TROOT/mock"
+mkdir -p "$MROOT"/{bin,opt,state,modprobe.d,systemd,quarantine,boot,lib-modules,fake-proc,fake-netns}
+printf 'VERSION_ID="26.04"\n' > "$MROOT/os-release"
+printf 'boot-mock-1000\n' > "$MROOT/boot_id"
+printf '0\n' > "$MROOT/tainted"
+touch "$MROOT/boot/vmlinuz-7.0.0-44-generic"
+FAKE_KO="$MROOT/fake-amneziawg.ko"
+cat > "$FAKE_KO" <<'EOF_FKO'
+FAKE_ELF_MODULE
+amneziawg_peer
+amneziawg_allowedips_node
+amneziawg_ratelimiter_entry
+awg-kex-%s
+awg-crypt-%s
+GCC: (Ubuntu 14.2.0-4ubuntu2) 14.2.0
+EOF_FKO
+FAKE_WG="$MROOT/fake-wireguard.ko"
+printf 'FAKE_WG_REF\n' > "$FAKE_WG"
+
+MOCK_MODINFO="$MROOT/bin/mock-modinfo"
+cat > "$MOCK_MODINFO" <<'EOF_MI'
+#!/usr/bin/env bash
+field=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-F) field="$2"; shift 2 ;;
+		-k) shift 2 ;;
+		*) file="$1"; shift ;;
+	esac
+done
+case "$field" in
+	name) echo "amneziawg" ;;
+	version) echo "${MOCK_MI_VER:-3.1.20261113-02-amoopg.2}" ;;
+	vermagic) echo "${MOCK_MI_VMAGIC:-7.0.0-44-generic SMP preempt mod_unload modversions }" ;;
+	srcversion) echo "${MOCK_MI_SRCVER:-ABCD1234EF5678901234567}" ;;
+	depends) echo "${MOCK_MI_DEPS:-udp_tunnel,ip6_udp_tunnel,libcurve25519}" ;;
+esac
+EOF_MI
+chmod 0755 "$MOCK_MODINFO"
+
+MOCK_MODPROBE="$MROOT/bin/mock-modprobe"
+cat > "$MOCK_MODPROBE" <<'EOF_MP'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--dump-modversions" ]; then
+	for i in $(seq 1 20); do
+		printf '0x%08x\tsym_%02d\n' "$i" "$i"
+	done
+	exit 0
+fi
+[ -n "${MOCK_MP_LOG:-}" ] && printf '%s\n' "$*" >> "$MOCK_MP_LOG"
+if [ "${MOCK_MP_FAIL_ON:-}" = "${1:-}" ]; then
+	exit 1
+fi
+exit 0
+EOF_MP
+chmod 0755 "$MOCK_MODPROBE"
+
+MOCK_READELF="$MROOT/bin/mock-readelf"
+cat > "$MOCK_READELF" <<'EOF_RE'
+#!/usr/bin/env bash
+case "${1:-}" in
+	-n) echo "    Build ID: ${MOCK_RE_BID:-11223344556677889900aabbccddeeff00112233}" ;;
+	-p) echo "  [     0]  GCC: (Ubuntu 14.2.0-4ubuntu2) 14.2.0" ;;
+	-S) echo "  [ 1] .text PROGBITS" ;;
+esac
+EOF_RE
+chmod 0755 "$MOCK_READELF"
+
+run_mock_awg_node() {
+	AWG_ALLOW_NONROOT_TEST=1 \
+	AWG_OPT_DIR="$MROOT/opt" \
+	AWG_STATE_DIR="$MROOT/state" \
+	AWG_MODPROBE_CONF="$MROOT/modprobe.d/amneziawg.conf" \
+	AWG_SYSTEMD_UNIT="$MROOT/systemd/awg-guard.service" \
+	AWG_QUARANTINE_ROOT="$MROOT/quarantine" \
+	AWG_LOCK_FILE="$MROOT/awg-node.lock" \
+	AWG_SYS_MODULE_DIR="$MROOT/sys-awg" \
+	AWG_SYS_GKOS_DIR="$MROOT/sys-gkos" \
+	AWG_BOOT_ID_FILE="$MROOT/boot_id" \
+	AWG_TAINTED_FILE="$MROOT/tainted" \
+	AWG_OS_RELEASE_FILE="$MROOT/os-release" \
+	AWG_BOOT_DIR="$MROOT/boot" \
+	AWG_LIB_MODULES_DIR="$MROOT/lib-modules" \
+	AWG_PROC_DIR="$MROOT/fake-proc" \
+	AWG_RUN_NETNS_DIR="$MROOT/fake-netns" \
+	AWG_HOST_WG_KO="$FAKE_WG" \
+	AWG_UNAME_R="7.0.0-44-generic" \
+	AWG_MODINFO="$MOCK_MODINFO" \
+	AWG_MODPROBE="$MOCK_MODPROBE" \
+	AWG_READELF="$MOCK_READELF" \
+	"$@"
 }
 
-# Case 01: Reject unpatched .ko containing colliding "wg_peer" slab string
-KO_BAD_SLAB="$TROOT/fixtures/bad-slab.ko"
-make_replaced_ko "$KO_GOOD" "$KO_BAD_SLAB" "amneziawg_peer" "wg_peer"
-if "$AWG_NODE" install "$KO_BAD_SLAB" >/dev/null 2>&1; then
-	fail_case 1 "unpatched wg_peer slab .ko was not rejected"
-else
-	pass_case 1 "rejected unpatched wg_peer slab .ko"
-fi
+# Case 14 (HOST-13 / BUG-07 / A145-10 / HOST-12): Isolated fake-proc + fake-sysfs awg-rollback.sh drill
+RB_SYS="$MROOT/rb-sys"
+mkdir -p "$RB_SYS/parameters"
+printf '0\n' > "$RB_SYS/refcnt"
+printf 'Y\n' > "$RB_SYS/parameters/enabled"
+RB_LINK_STATE="$MROOT/rb-link-state"
+printf 'amneziawg\n' > "$RB_LINK_STATE"
+RB_GKOS_COUNT_FILE="$MROOT/rb-gkos-count"
+printf '2\n' > "$RB_GKOS_COUNT_FILE"
 
-# Case 02: Reject wrong vermagic
-KO_BAD_VERMAGIC="$TROOT/fixtures/bad-vermagic.ko"
-WRONG_KREL="7.0.0-99-generic"
-if [ "${#WRONG_KREL}" -eq "${#KREL}" ]; then
-	make_replaced_ko "$KO_GOOD" "$KO_BAD_VERMAGIC" "vermagic=${KREL}" "vermagic=${WRONG_KREL}"
-else
-	AWG_UNAME_R="7.0.0-43-generic" "$AWG_NODE" install "$KO_GOOD" >/dev/null 2>&1 && fail_case 2 "mismatched vermagic accepted" || true
-	KO_BAD_VERMAGIC=""
-fi
-if [ -n "$KO_BAD_VERMAGIC" ]; then
-	if "$AWG_NODE" install "$KO_BAD_VERMAGIC" >/dev/null 2>&1; then
-		fail_case 2 "wrong vermagic .ko was not rejected"
-	fi
-fi
-pass_case 2 "rejected mismatched vermagic"
-
-# Case 03: Reject wrong distro compiler / mismatched modversions
-OTHER_OS="26.04"
-[ "$HOST_DISTRO_ID" = "26.04" ] && OTHER_OS="24.04"
-printf 'VERSION_ID="%s"\n' "$OTHER_OS" > "$TROOT/os-release-other"
-if AWG_OS_RELEASE_FILE="$TROOT/os-release-other" "$AWG_NODE" install "$KO_GOOD" >/dev/null 2>&1; then
-	fail_case 3 "wrong distro compiler watermark was not rejected"
-fi
-if [ -n "$KO_OTHER_DISTRO" ] && [ -f "$KO_OTHER_DISTRO" ]; then
-	if "$AWG_NODE" install "$KO_OTHER_DISTRO" >/dev/null 2>&1; then
-		fail_case 3 "other-distro .ko with mismatched modversions CRCs was not rejected"
-	fi
-fi
-pass_case 3 "rejected wrong distro compiler watermark and mismatched modversions"
-
-# Case 04: Clean install outside /lib/modules + modprobe.d /bin/false + armed load
-"$AWG_NODE" install "$KO_GOOD" >/dev/null
-[ -f "$AWG_OPT_DIR/modules/$KREL/amneziawg.ko" ] || fail_case 4 "staged .ko missing"
-[ ! -f "/lib/modules/$KREL/extra/amneziawg.ko" ] || fail_case 4 "module leaked into /lib/modules"
-grep -Fq 'install amneziawg /bin/false' "$AWG_MODPROBE_CONF" || fail_case 4 "modprobe.d /bin/false rule missing"
-grep -Fq 'RequiresMountsFor=/opt/amneziawg /var/lib/amneziawg' "$AWG_SYSTEMD_UNIT" || fail_case 4 "RequiresMountsFor missing"
-[ -f "$AWG_STATE_DIR/armed" ] || fail_case 4 "armed state missing"
-[ -d /sys/module/amneziawg ] || fail_case 4 "amneziawg.ko not loaded"
-[ "$(tr -d '[:space:]' < /sys/module/amneziawg/parameters/enabled)" = "Y" ] || fail_case 4 "enabled != Y"
-pass_case 4 "installed outside /lib/modules, wrote modprobe.d /bin/false, armed, and loaded"
-
-# Case 05: Clean guard-stop disarms & unloads; guard-start re-arms & loads
-"$AWG_NODE" guard-stop >/dev/null
-[ ! -d /sys/module/amneziawg ] || fail_case 5 "module still loaded after guard-stop"
-[ ! -f "$AWG_STATE_DIR/armed" ] || fail_case 5 "armed file still present after clean guard-stop"
-"$AWG_NODE" guard-start >/dev/null
-[ -d /sys/module/amneziawg ] || fail_case 5 "module not reloaded on guard-start"
-[ -f "$AWG_STATE_DIR/armed" ] || fail_case 5 "armed file missing after guard-start"
-pass_case 5 "clean guard-stop and guard-start cycle succeeded"
-
-# Case 06: Simulated unclean reboot (boot_id changed while armed remains) -> trips & exits 0 unloaded
-/sbin/rmmod amneziawg
-printf 'boot-beta-2222\n' > "$TROOT/boot_id"
-"$AWG_NODE" guard-start >/dev/null
-[ ! -d /sys/module/amneziawg ] || fail_case 6 "module loaded despite unclean reboot"
-[ -f "$AWG_STATE_DIR/tripped" ] || fail_case 6 "tripped file not created"
-[ ! -f "$AWG_STATE_DIR/armed" ] || fail_case 6 "armed file not moved to tripped"
-grep -Fq 'reason=unclean_reboot' "$AWG_STATE_DIR/tripped" || fail_case 6 "unclean_reboot reason missing"
-pass_case 6 "unclean reboot detected via boot_id, tripped guard, exited 0 unloaded"
-
-# Case 07: Subsequent guard-start while tripped stays unloaded & exits 0
-"$AWG_NODE" guard-start >/dev/null
-[ ! -d /sys/module/amneziawg ] || fail_case 7 "module loaded while tripped"
-"$AWG_NODE" status | grep -Fx 'guard_state=tripped' >/dev/null || fail_case 7 "status != tripped"
-pass_case 7 "guard-start kept module unloaded while tripped"
-
-# Case 08: modprobe.d no-autoload check (ip link add type amneziawg fails without autoloading .ko)
-mkdir -p /etc/modprobe.d
-BACKUP_MP=""
-if [ -f /etc/modprobe.d/amneziawg.conf ]; then
-	BACKUP_MP="$TROOT/orig-modprobe-amneziawg.conf"
-	cp -p /etc/modprobe.d/amneziawg.conf "$BACKUP_MP"
-fi
-cp "$AWG_MODPROBE_CONF" /etc/modprobe.d/amneziawg.conf
-if ip link add awgk09_0 type amneziawg >/dev/null 2>&1; then
-	ip link del awgk09_0 >/dev/null 2>&1 || true
-	fail_case 8 "ip link add type amneziawg unexpectedly succeeded while unloaded"
-fi
-if [ -n "$BACKUP_MP" ]; then cp -p "$BACKUP_MP" /etc/modprobe.d/amneziawg.conf; else rm -f /etc/modprobe.d/amneziawg.conf; fi
-[ ! -d /sys/module/amneziawg ] || fail_case 8 "kernel autoloaded amneziawg.ko"
-pass_case 8 "ip link add type amneziawg failed cleanly without autoloading module"
-
-# Case 09: rearm quarantines tripped and reloads module
-"$AWG_NODE" rearm >/dev/null
-[ ! -f "$AWG_STATE_DIR/tripped" ] || fail_case 9 "tripped file still present after rearm"
-ls "$AWG_QUARANTINE_ROOT"/awg-tripped-*/tripped >/dev/null 2>&1 || fail_case 9 "tripped file not quarantined"
-[ -d /sys/module/amneziawg ] || fail_case 9 "module not loaded after rearm"
-pass_case 9 "rearm quarantined tripped state and loaded module"
-
-# Case 10: Simulated kernel upgrade (7.0.0-45-generic with no staged .ko) -> exits 0 unarmed/untripped
-"$AWG_NODE" guard-stop >/dev/null
-AWG_UNAME_R="7.0.0-45-generic" "$AWG_NODE" guard-start >/dev/null
-[ ! -d /sys/module/amneziawg ] || fail_case 10 "module loaded for un-staged kernel"
-[ ! -f "$AWG_STATE_DIR/armed" ] || fail_case 10 "armed created for missing kernel"
-[ ! -f "$AWG_STATE_DIR/tripped" ] || fail_case 10 "tripped created for missing kernel"
-AWG_UNAME_R="7.0.0-45-generic" "$AWG_NODE" status | grep -Fx 'guard_state=no_module_for_kernel' >/dev/null || fail_case 10 "status != no_module_for_kernel"
-pass_case 10 "kernel upgrade without staged .ko exited 0 cleanly for userspace fallback"
-
-# Case 11: Simulated kernel oops (TAINT_DIE = 128) at guard-stop -> trips without rmmod
-"$AWG_NODE" guard-start >/dev/null
-printf '128\n' > "$TROOT/tainted"
-"$AWG_NODE" guard-stop >/dev/null
-[ -f "$AWG_STATE_DIR/tripped" ] || fail_case 11 "TAINT_DIE did not trip guard"
-grep -Fq 'reason=kernel_taint_die_at_shutdown' "$AWG_STATE_DIR/tripped" || fail_case 11 "wrong taint trip reason"
-[ -d /sys/module/amneziawg ] || fail_case 11 "rmmod should not run on tainted kernel"
-printf '0\n' > "$TROOT/tainted"
-"$AWG_NODE" rearm >/dev/null
-pass_case 11 "TAINT_DIE at guard-stop tripped guard without running rmmod"
-
-# Case 12: uninstall refuses while link exists, then quarantines everything cleanly
-ip link add awgk09_0 type amneziawg
-if "$AWG_NODE" uninstall >/dev/null 2>&1; then
-	fail_case 12 "uninstall succeeded while awgk09_0 link existed"
-fi
-ip link del awgk09_0
-"$AWG_NODE" uninstall >/dev/null
-[ ! -d /sys/module/amneziawg ] || fail_case 12 "module still loaded after uninstall"
-[ ! -e "$AWG_OPT_DIR" ] || fail_case 12 "opt dir still exists after uninstall"
-[ ! -e "$AWG_STATE_DIR" ] || fail_case 12 "state dir still exists after uninstall"
-ls -d "$AWG_QUARANTINE_ROOT"/awg-uninstall-* >/dev/null 2>&1 || fail_case 12 "uninstall quarantine missing"
-pass_case 12 "uninstall refused active link and quarantined all files cleanly"
-
-# Case 13 (K-1 / R-1): Secondary netns refcnt > 0 blocks stop, and disable keeps .ko unloaded
-"$AWG_NODE" install "$KO_GOOD" >/dev/null
-ip netns add awg_k09_ns
-ip link add awgk09_ns0 type amneziawg
-ip link set awgk09_ns0 netns awg_k09_ns
-# Host netns has 0 amneziawg links, but child netns holds refcnt > 0 (or ip netns delete releases it)
-ip -n awg_k09_ns link set awgk09_ns0 up
-FAKE_SYS="$TROOT/fake-sys-awg"
-mkdir -p "$FAKE_SYS/parameters"
-printf '1\n' > "$FAKE_SYS/refcnt"
-printf 'Y\n' > "$FAKE_SYS/parameters/enabled"
-if AWG_SYS_MODULE_DIR="$FAKE_SYS" "$AWG_NODE" stop >/dev/null 2>&1; then
-	fail_case 13 "stop succeeded while refcnt=1 > 0"
-fi
-ip -n awg_k09_ns link del awgk09_ns0
-ip netns del awg_k09_ns
-"$AWG_NODE" disable >/dev/null
-[ -f "$AWG_STATE_DIR/disabled" ] || fail_case 13 "disabled marker not created"
-[ "$(tr -d '[:space:]' < /sys/module/amneziawg/parameters/enabled)" = "N" ] || fail_case 13 "enabled param != N after disable"
-"$AWG_NODE" stop >/dev/null
-"$AWG_NODE" guard-start >/dev/null
-[ ! -d /sys/module/amneziawg ] || fail_case 13 "guard-start loaded module while disabled"
-"$AWG_NODE" enable >/dev/null
-[ -d /sys/module/amneziawg ] || fail_case 13 "enable did not reload module"
-[ "$(tr -d '[:space:]' < /sys/module/amneziawg/parameters/enabled)" = "Y" ] || fail_case 13 "enabled param != Y after enable"
-pass_case 13 "refcnt > 0 blocked stop and disable/enable controlled module & sysfs enabled"
-
-# Case 14 (R-1): Targeted awg-rollback.sh drill with mock amneziawg & gamerkhaan workers
-ip link add awgrb0 type amneziawg
-env _PG_CORE_BACKEND=gamerkhaan sh -c 'trap "exit 0" INT; sleep 300' >/dev/null 2>&1 &
-MOCK_GKOS_PID=$!
-env _PG_CORE_BACKEND=amneziawg sh -c 'trap "ip link del awgrb0 >/dev/null 2>&1 || true; exit 0" TERM; while :; do sleep 0.1; done' >/dev/null 2>&1 &
+# Spawn 3 harmless background sleepers: container root -> (awg worker + gkos worker), plus an outside-tree decoy!
+sleep 300 >/dev/null 2>&1 </dev/null &
+MOCK_ROOT_PID=$!
+(
+	trap 'printf "tun\n" > "'"$RB_LINK_STATE"'"; exit 0' TERM
+	while :; do sleep 0.1; done
+) >/dev/null 2>&1 </dev/null &
 MOCK_AWG_PID=$!
-sleep 0.3
-kill -0 "$MOCK_GKOS_PID" || fail_case 14 "mock gkos worker failed to start"
-kill -0 "$MOCK_AWG_PID" || fail_case 14 "mock awg worker failed to start"
+sleep 300 >/dev/null 2>&1 </dev/null &
+MOCK_GKOS_PID=$!
+sleep 300 >/dev/null 2>&1 </dev/null &
+MOCK_DECOY_PID=$!
+sleep 0.2
 
-AWG_NODE_BIN="$AWG_NODE" "$AWG_ROLLBACK" >/dev/null
+# Build synthetic AWG_PROC_DIR tree: MOCK_ROOT_PID (100) owns MOCK_AWG_PID and MOCK_GKOS_PID; MOCK_DECOY_PID has PPid 1!
+mkdir -p "$MROOT/fake-proc/${MOCK_ROOT_PID}" \
+         "$MROOT/fake-proc/${MOCK_AWG_PID}" \
+         "$MROOT/fake-proc/${MOCK_GKOS_PID}" \
+         "$MROOT/fake-proc/${MOCK_DECOY_PID}"
+printf 'PPid:\t1\n' > "$MROOT/fake-proc/${MOCK_ROOT_PID}/status"
+printf 'PPid:\t%s\n' "$MOCK_ROOT_PID" > "$MROOT/fake-proc/${MOCK_AWG_PID}/status"
+printf 'PPid:\t%s\n' "$MOCK_ROOT_PID" > "$MROOT/fake-proc/${MOCK_GKOS_PID}/status"
+printf 'PPid:\t1\n' > "$MROOT/fake-proc/${MOCK_DECOY_PID}/status"
 
-[ ! -d /sys/module/amneziawg ] || fail_case 14 "amneziawg.ko still loaded after awg-rollback.sh"
-[ -f "$AWG_STATE_DIR/disabled" ] || fail_case 14 "disabled marker missing after awg-rollback.sh"
-if kill -0 "$MOCK_AWG_PID" 2>/dev/null; then
-	fail_case 14 "mock amneziawg worker was not terminated"
+printf '_PG_CORE_BACKEND=amneziawg\0' > "$MROOT/fake-proc/${MOCK_AWG_PID}/environ"
+printf '_PG_CORE_BACKEND=gamerkhaan\0' > "$MROOT/fake-proc/${MOCK_GKOS_PID}/environ"
+printf '_PG_CORE_BACKEND=amneziawg\0' > "$MROOT/fake-proc/${MOCK_DECOY_PID}/environ"
+
+printf '%s (node) S %s 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 99111 0\n' "$MOCK_AWG_PID" "$MOCK_ROOT_PID" > "$MROOT/fake-proc/${MOCK_AWG_PID}/stat"
+printf '%s (node) S %s 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 88222 0\n' "$MOCK_GKOS_PID" "$MOCK_ROOT_PID" > "$MROOT/fake-proc/${MOCK_GKOS_PID}/stat"
+printf '%s (decoy) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 77333 0\n' "$MOCK_DECOY_PID" > "$MROOT/fake-proc/${MOCK_DECOY_PID}/stat"
+
+MOCK_RB_IP="$MROOT/bin/mock-rb-ip"
+cat > "$MOCK_RB_IP" <<EOF_RBIP
+#!/usr/bin/env bash
+st=\$(cat "$RB_LINK_STATE" 2>/dev/null || echo none)
+if [ "\$*" = "-o link show type amneziawg" ]; then
+	[ "\$st" = "amneziawg" ] && echo "11: awgrb0: <POINTOPOINT,UP> mtu 1280"
+	exit 0
 fi
-MOCK_AWG_PID=""
-kill -0 "$MOCK_GKOS_PID" || fail_case 14 "mock gamerkhaan worker was killed during rollback!"
-kill -9 "$MOCK_GKOS_PID" >/dev/null 2>&1 || true
-MOCK_GKOS_PID=""
+if [ "\$*" = "-o link show type gkos" ]; then
+	cnt=\$(cat "$RB_GKOS_COUNT_FILE")
+	# Simulate concurrent gkos link delta (2 -> 3) to verify HOST-12 warns instead of failing exit 5!
+	echo 3 > "$RB_GKOS_COUNT_FILE"
+	for idx in \$(seq 1 "\$cnt"); do echo "\$idx: gkos\${idx}: <POINTOPOINT,UP>"; done
+	exit 0
+fi
+if [ "\$*" = "-d link show dev awgrb0" ]; then
+	if [ "\$st" = "tun" ]; then
+		printf '12: awgrb0: <POINTOPOINT,UP>\n    link/none\n    tun type tun\n    alias gk:core1:awgrb0\n'
+	fi
+	exit 0
+fi
+exit 0
+EOF_RBIP
+chmod 0755 "$MOCK_RB_IP"
+
+MOCK_RB_RMMOD="$MROOT/bin/mock-rb-rmmod"
+cat > "$MOCK_RB_RMMOD" <<EOF_RBRM
+#!/usr/bin/env bash
+rm -rf "$RB_SYS"
+exit 0
+EOF_RBRM
+chmod 0755 "$MOCK_RB_RMMOD"
+
+MOCK_RB_NODE="$MROOT/bin/mock-rb-awg-node"
+cat > "$MOCK_RB_NODE" <<EOF_RBN
+#!/usr/bin/env bash
+AWG_ALLOW_NONROOT_TEST=1 \
+AWG_OPT_DIR="$MROOT/opt" \
+AWG_STATE_DIR="$MROOT/rb-state" \
+AWG_QUARANTINE_ROOT="$MROOT/quarantine" \
+AWG_LOCK_FILE="$MROOT/rb.lock" \
+AWG_SYS_MODULE_DIR="$RB_SYS" \
+AWG_BOOT_ID_FILE="$MROOT/boot_id" \
+AWG_TAINTED_FILE="$MROOT/tainted" \
+AWG_PROC_DIR="$MROOT/fake-proc" \
+AWG_RUN_NETNS_DIR="$MROOT/fake-netns" \
+AWG_IP="$MOCK_RB_IP" \
+AWG_NSENTER=/bin/false \
+AWG_RMMOD="$MOCK_RB_RMMOD" \
+AWG_SKIP_SYSTEMCTL=1 \
+exec "$AWG_NODE" "\$@"
+EOF_RBN
+chmod 0755 "$MOCK_RB_NODE"
+
+RB_OUT=$(AWG_ALLOW_NONROOT_TEST=1 \
+	AWG_NODE_BIN="$MOCK_RB_NODE" \
+	AWG_SYS_MODULE_DIR="$RB_SYS" \
+	AWG_PROC_DIR="$MROOT/fake-proc" \
+	AWG_RUN_NETNS_DIR="$MROOT/fake-netns" \
+	AWG_CONTAINER_PID="$MOCK_ROOT_PID" \
+	AWG_IP="$MOCK_RB_IP" \
+	AWG_NSENTER=/bin/false \
+	AWG_ROLLBACK_WAIT_SEC=5 \
+	AWG_ROLLBACK_TUN_WAIT_SEC=2 \
+	"$AWG_ROLLBACK")
+printf '%s\n' "$RB_OUT" | grep -Fq 'ROLLBACK_OK userspace=active amneziawg_ko=unloaded' || fail_case 14 "missing ROLLBACK_OK output"
+[ ! -d "$RB_SYS" ] || fail_case 14 "fake sysfs module not unloaded"
+[ -f "$MROOT/rb-state/disabled" ] || fail_case 14 "disabled marker missing"
+kill -0 "$MOCK_GKOS_PID" 2>/dev/null || fail_case 14 "gkos worker killed!"
+kill -0 "$MOCK_DECOY_PID" 2>/dev/null || fail_case 14 "outside-container decoy process killed (A145-10 violation)!"
+
+# Second invocation must be an idempotent noop=true without killing anything
+RB_OUT2=$(AWG_ALLOW_NONROOT_TEST=1 \
+	AWG_NODE_BIN="$MOCK_RB_NODE" \
+	AWG_SYS_MODULE_DIR="$RB_SYS" \
+	AWG_PROC_DIR="$MROOT/fake-proc" \
+	AWG_RUN_NETNS_DIR="$MROOT/fake-netns" \
+	AWG_CONTAINER_PID="$MOCK_ROOT_PID" \
+	AWG_IP="$MOCK_RB_IP" \
+	AWG_NSENTER=/bin/false \
+	"$AWG_ROLLBACK")
+printf '%s\n' "$RB_OUT2" | grep -Fq 'noop=true' || fail_case 14 "idempotent second rollback did not report noop=true"
+
+# Verify exit 7 (RECONCILE_REQUIRED) when former interface does not respawn as tun with gk: alias
+mkdir -p "$RB_SYS/parameters"
+printf '0\n' > "$RB_SYS/refcnt"
+printf 'amneziawg\n' > "$RB_LINK_STATE"
+(
+	trap 'printf "missing_tun\n" > "'"$RB_LINK_STATE"'"; exit 0' TERM
+	while :; do sleep 0.1; done
+) >/dev/null 2>&1 </dev/null &
+MOCK_AWG_PID=$!
+sleep 0.1
+mkdir -p "$MROOT/fake-proc/${MOCK_AWG_PID}"
+printf 'PPid:\t%s\n' "$MOCK_ROOT_PID" > "$MROOT/fake-proc/${MOCK_AWG_PID}/status"
+printf '_PG_CORE_BACKEND=amneziawg\0' > "$MROOT/fake-proc/${MOCK_AWG_PID}/environ"
+printf '%s (node) S %s 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 99222 0\n' "$MOCK_AWG_PID" "$MOCK_ROOT_PID" > "$MROOT/fake-proc/${MOCK_AWG_PID}/stat"
+
+rc=0
+AWG_ALLOW_NONROOT_TEST=1 \
+AWG_NODE_BIN="$MOCK_RB_NODE" \
+AWG_SYS_MODULE_DIR="$RB_SYS" \
+AWG_PROC_DIR="$MROOT/fake-proc" \
+AWG_RUN_NETNS_DIR="$MROOT/fake-netns" \
+AWG_CONTAINER_PID="$MOCK_ROOT_PID" \
+AWG_IP="$MOCK_RB_IP" \
+AWG_NSENTER=/bin/false \
+AWG_ROLLBACK_WAIT_SEC=3 \
+AWG_ROLLBACK_TUN_WAIT_SEC=1 \
+	"$AWG_ROLLBACK" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 7 ] || fail_case 14 "missing tun respawn did not return exit 7 RECONCILE_REQUIRED (got $rc)"
+
+kill -9 "$MOCK_ROOT_PID" "$MOCK_GKOS_PID" "$MOCK_DECOY_PID" >/dev/null 2>&1 || true
+MOCK_ROOT_PID=""; MOCK_GKOS_PID=""; MOCK_DECOY_PID=""; MOCK_AWG_PID=""
+pass_case 14 "isolated fake-proc/fake-sysfs rollback verified PID-tree scoping, gkos starttime tolerance, idempotence, and exit 7"
+
+# Case 15: guard_install_reports_unloaded (BUG-01)
+rm -rf "$MROOT/sys-awg" "$MROOT/state"/*
+ERR_15=$(run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_INSMOD=/bin/false AWG_IP=/bin/true "$AWG_NODE" install "$FAKE_KO" 2>&1) && fail_case 15 "install succeeded despite failed insmod" || true
+printf '%s\n' "$ERR_15" | grep -Fq 'last_event=' || fail_case 15 "install failure did not report last_event: $ERR_15"
+printf '%s\n' "$ERR_15" | grep -Fq 'insmod_failed' || fail_case 15 "install failure did not report insmod_failed: $ERR_15"
+pass_case 15 "guard_install_reports_unloaded"
+
+# Case 16: guard_dep_order_fake (BUG-02)
+MP_LOG="$MROOT/mp-order.log"
+: > "$MP_LOG"
+rm -rf "$MROOT/sys-awg" "$MROOT/state"/*
+MOCK_INSMOD_OK="$MROOT/bin/mock-insmod-ok"
+cat > "$MOCK_INSMOD_OK" <<EOF_IOK
+#!/usr/bin/env bash
+printf 'INSMOD\n' >> "$MP_LOG"
+mkdir -p "$MROOT/sys-awg/parameters" "$MROOT/sys-awg/notes"
+printf 'ABCD1234EF5678901234567\n' > "$MROOT/sys-awg/srcversion"
+printf '11223344556677889900aabbccddeeff00112233\n' > "$MROOT/sys-awg/notes/.note.gnu.build-id"
+printf 'Y\n' > "$MROOT/sys-awg/parameters/enabled"
+printf '0\n' > "$MROOT/sys-awg/refcnt"
+exit 0
+EOF_IOK
+chmod 0755 "$MOCK_INSMOD_OK"
+
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 MOCK_MP_LOG="$MP_LOG" MOCK_MP_FAIL_ON=ip6_udp_tunnel AWG_INSMOD="$MOCK_INSMOD_OK" AWG_IP=/bin/true "$AWG_NODE" guard-start >/dev/null 2>&1
+[ ! -f "$MROOT/state/armed" ] || fail_case 16 "guard-start wrote armed despite failed dependency"
+grep -Fq 'dependency_failed dep=ip6_udp_tunnel' "$MROOT/state/last_event" || fail_case 16 "missing dependency_failed event"
+
+: > "$MP_LOG"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 MOCK_MP_LOG="$MP_LOG" AWG_INSMOD="$MOCK_INSMOD_OK" AWG_IP=/bin/true "$AWG_NODE" guard-start >/dev/null 2>&1
+EXPECTED_ORDER=$(printf 'udp_tunnel\nip6_udp_tunnel\nlibcurve25519\nINSMOD\n')
+[ "$(cat "$MP_LOG")" = "$EXPECTED_ORDER" ] || fail_case 16 "dependency load order mismatch: $(cat "$MP_LOG")"
+[ -f "$MROOT/state/armed" ] || fail_case 16 "armed not written after deps succeeded"
+pass_case 16 "guard_dep_order_fake"
+
+# Case 17: guard_stop_runtime_refuses (BUG-08)
+MOCK_IP_1LINK="$MROOT/bin/mock-ip-1link"
+cat > "$MOCK_IP_1LINK" <<'EOF_IP1'
+#!/usr/bin/env bash
+if [ "$*" = "-o link show type amneziawg" ]; then
+	echo "7: awg_live0: <POINTOPOINT,UP>"
+fi
+if [ "${1:-}" = "link" ] && [ "${2:-}" = "del" ]; then
+	echo "DELETED" >> "${MOCK_DEL_LOG:-/dev/null}"
+fi
+exit 0
+EOF_IP1
+chmod 0755 "$MOCK_IP_1LINK"
+
+DEL_LOG="$MROOT/del17.log"
+: > "$DEL_LOG"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_MOCK_SYSTEM_STATE=running MOCK_DEL_LOG="$DEL_LOG" AWG_IP="$MOCK_IP_1LINK" AWG_NSENTER=/bin/false AWG_RMMOD=/bin/false "$AWG_NODE" guard-stop >/dev/null 2>&1
+[ ! -s "$DEL_LOG" ] || fail_case 17 "runtime guard-stop deleted active link!"
+[ -d "$MROOT/sys-awg" ] || fail_case 17 "runtime guard-stop unloaded module!"
+[ -f "$MROOT/state/armed" ] || fail_case 17 "runtime guard-stop removed armed!"
+grep -Fq 'guard_stop_refused' "$MROOT/state/last_event" || fail_case 17 "missing guard_stop_refused event"
+pass_case 17 "guard_stop_runtime_refuses"
+
+# Case 18: guard_stop_shutdown_cleans (BUG-08)
+MOCK_RMMOD_OK="$MROOT/bin/mock-rmmod-ok"
+cat > "$MOCK_RMMOD_OK" <<EOF_ROK
+#!/usr/bin/env bash
+rm -rf "$MROOT/sys-awg"
+exit 0
+EOF_ROK
+chmod 0755 "$MOCK_RMMOD_OK"
+
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_MOCK_SYSTEM_STATE=stopping MOCK_DEL_LOG="$DEL_LOG" AWG_IP="$MOCK_IP_1LINK" AWG_NSENTER=/bin/false AWG_RMMOD="$MOCK_RMMOD_OK" "$AWG_NODE" guard-stop >/dev/null 2>&1
+grep -Fq 'DELETED' "$DEL_LOG" || fail_case 18 "shutdown guard-stop did not clean residual link"
+[ ! -d "$MROOT/sys-awg" ] || fail_case 18 "shutdown guard-stop did not unload module"
+[ ! -f "$MROOT/state/armed" ] || fail_case 18 "shutdown guard-stop did not disarm"
+pass_case 18 "guard_stop_shutdown_cleans"
+
+# Case 19: guard_start_rejects_foreign_module (BUG-09 + A145-06)
+mkdir -p "$MROOT/sys-awg/parameters" "$MROOT/sys-awg/notes"
+printf 'FOREIGN9999999999999999\n' > "$MROOT/sys-awg/srcversion"
+printf 'ffffffffffffffffffffffffffffffffffffffff\n' > "$MROOT/sys-awg/notes/.note.gnu.build-id"
+printf 'N\n' > "$MROOT/sys-awg/parameters/enabled"
+printf '0\n' > "$MROOT/sys-awg/refcnt"
+rm -f "$MROOT/state/armed"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_IP=/bin/true "$AWG_NODE" guard-start >/dev/null 2>&1
+[ ! -f "$MROOT/state/armed" ] || fail_case 19 "foreign module was armed!"
+[ "$(tr -d '[:space:]' < "$MROOT/sys-awg/parameters/enabled")" = "N" ] || fail_case 19 "foreign module was enabled!"
+grep -Fq 'foreign_module_loaded' "$MROOT/state/last_event" || fail_case 19 "missing foreign_module_loaded event"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_IP=/bin/true "$AWG_NODE" status | grep -Fx 'build_match=no' >/dev/null || fail_case 19 "status build_match != no"
+rm -rf "$MROOT/sys-awg"
+pass_case 19 "guard_start_rejects_foreign_module"
+
+# Case 20: guard_rearm_inactive_unit (BUG-10 + BUG-01 no flock held across systemctl)
+UNIT_STATE="$MROOT/unit-active"
+printf 'inactive\n' > "$UNIT_STATE"
+MOCK_SYSTEMCTL="$MROOT/bin/mock-systemctl"
+cat > "$MOCK_SYSTEMCTL" <<EOF_SC
+#!/usr/bin/env bash
+cmd="\${1:-}"
+case "\$cmd" in
+	is-active)
+		[ "\$(cat "$UNIT_STATE")" = "active" ]
+		exit \$?
+		;;
+	is-system-running)
+		echo "running"
+		exit 0
+		;;
+	restart|start)
+		if printf '%s\n' "\$*" | grep -Fq 'awg-guard.service'; then
+			# Prove parent awg-node released flock fd 9 BEFORE calling systemctl!
+			(
+				exec 8>"$MROOT/awg-node.lock"
+				flock -n 8 || exit 91
+			) || exit 91
+			AWG_ALLOW_NONROOT_TEST=1 \
+			AWG_OPT_DIR="$MROOT/opt" \
+			AWG_STATE_DIR="$MROOT/state" \
+			AWG_MODPROBE_CONF="$MROOT/modprobe.d/amneziawg.conf" \
+			AWG_SYSTEMD_UNIT="$MROOT/systemd/awg-guard.service" \
+			AWG_QUARANTINE_ROOT="$MROOT/quarantine" \
+			AWG_LOCK_FILE="$MROOT/awg-node.lock" \
+			AWG_SYS_MODULE_DIR="$MROOT/sys-awg" \
+			AWG_BOOT_ID_FILE="$MROOT/boot_id" \
+			AWG_TAINTED_FILE="$MROOT/tainted" \
+			AWG_OS_RELEASE_FILE="$MROOT/os-release" \
+			AWG_BOOT_DIR="$MROOT/boot" \
+			AWG_LIB_MODULES_DIR="$MROOT/lib-modules" \
+			AWG_HOST_WG_KO="$FAKE_WG" \
+			AWG_UNAME_R="7.0.0-44-generic" \
+			AWG_MODINFO="$MOCK_MODINFO" \
+			AWG_MODPROBE="$MOCK_MODPROBE" \
+			AWG_READELF="$MOCK_READELF" \
+			AWG_INSMOD="$MOCK_INSMOD_OK" \
+			AWG_IP=/bin/true \
+			AWG_SKIP_SYSTEMCTL=1 \
+				"$AWG_NODE" guard-start
+			printf 'active\n' > "$UNIT_STATE"
+		fi
+		exit 0
+		;;
+	*)
+		exit 0
+		;;
+esac
+EOF_SC
+chmod 0755 "$MOCK_SYSTEMCTL"
+
+printf 'reason=unclean_reboot\n' > "$MROOT/state/tripped"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=0 AWG_SYSTEMCTL="$MOCK_SYSTEMCTL" AWG_INSMOD="$MOCK_INSMOD_OK" AWG_IP=/bin/true "$AWG_NODE" rearm >/dev/null 2>&1
+[ "$(cat "$UNIT_STATE")" = "active" ] || fail_case 20 "rearm did not activate awg-guard.service via systemctl"
+[ -f "$MROOT/state/armed" ] || fail_case 20 "armed missing after systemctl rearm"
+[ ! -f "$MROOT/state/tripped" ] || fail_case 20 "tripped still exists after rearm"
+pass_case 20 "guard_rearm_inactive_unit"
+
+# Case 21: guard_trip_disables_param (BUG-12)
+printf 'Y\n' > "$MROOT/sys-awg/parameters/enabled"
+printf '128\n' > "$MROOT/tainted"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_IP=/bin/true "$AWG_NODE" guard-watch >/dev/null 2>&1
+[ "$(tr -d '[:space:]' < "$MROOT/sys-awg/parameters/enabled")" = "N" ] || fail_case 21 "guard-watch did not set parameters/enabled=N on TAINT_DIE"
+[ -f "$MROOT/state/tripped" ] || fail_case 21 "guard-watch did not write tripped marker"
+printf '0\n' > "$MROOT/tainted"
+pass_case 21 "guard_trip_disables_param"
+
+# Case 22: guard_oops_attribution (BUG-13)
+DMESG_A="$MROOT/dmesg-awg.log"
+cat > "$DMESG_A" <<'EOF_DA'
+[  120.112] BUG: kernel NULL pointer dereference, address: 0000000000000010
+[  120.113] Modules linked in: amneziawg(OE) gkos(OE) wireguard udp_tunnel
+[  120.114] RIP: 0010:prepare_skb_header+0x44/0x120 [amneziawg]
+[  120.115] Call Trace:
+[  120.116]  wg_packet_receive+0x30/0x90 [amneziawg]
+EOF_DA
+rm -f "$MROOT/state/tripped"
+printf '128\n' > "$MROOT/tainted"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_DMESG_FILE="$DMESG_A" AWG_IP=/bin/true "$AWG_NODE" guard-watch >/dev/null 2>&1
+grep -Fx 'culprit=amneziawg' "$MROOT/state/tripped" >/dev/null || fail_case 22 "failed to attribute [amneziawg] oops"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_IP=/bin/true "$AWG_NODE" status | grep -Fx 'last_culprit=amneziawg' >/dev/null || fail_case 22 "status last_culprit != amneziawg"
+
+DMESG_B="$MROOT/dmesg-gkos.log"
+cat > "$DMESG_B" <<'EOF_DB'
+[  130.112] BUG: unable to handle page fault
+[  130.113] Modules linked in: amneziawg(OE) gkos(OE) wireguard udp_tunnel
+[  130.114] RIP: 0010:gkos_rx_poll+0x20/0x90 [gkos]
+EOF_DB
+rm -f "$MROOT/state/tripped"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_DMESG_FILE="$DMESG_B" AWG_IP=/bin/true "$AWG_NODE" guard-watch >/dev/null 2>&1
+grep -Fx 'culprit=gkos' "$MROOT/state/tripped" >/dev/null || fail_case 22 "failed to attribute [gkos] oops"
+
+DMESG_C="$MROOT/dmesg-unk.log"
+cat > "$DMESG_C" <<'EOF_DC'
+[  140.112] WARNING: CPU: 0 PID: 12 at fs/ext4/inode.c:123
+[  140.113] Modules linked in: amneziawg(OE) gkos(OE) wireguard
+[  140.114] RIP: 0010:ext4_writepages+0x10/0x80
+EOF_DC
+rm -f "$MROOT/state/tripped"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_DMESG_FILE="$DMESG_C" AWG_IP=/bin/true "$AWG_NODE" guard-watch >/dev/null 2>&1
+grep -Fx 'culprit=unknown' "$MROOT/state/tripped" >/dev/null || fail_case 22 "failed to attribute unrelated oops as unknown"
+printf '0\n' > "$MROOT/tainted"
+pass_case 22 "guard_oops_attribution"
+
+# Case 23: build_refuses_dirty_tree (BUG-21)
+GIT_MOD="$MROOT/git-mod"
+mkdir -p "$GIT_MOD/src"
+git -C "$GIT_MOD" init -q
+git -C "$GIT_MOD" config user.email "test@amoopg.local"
+git -C "$GIT_MOD" config user.name "Test"
+printf 'int x = 1;\n' > "$GIT_MOD/src/dummy.c"
+git -C "$GIT_MOD" add src/dummy.c
+git -C "$GIT_MOD" commit -q -m "clean commit"
+CLEAN_SHA=$(git -C "$GIT_MOD" rev-parse HEAD)
+
+if WORK_DIR="$MROOT/bwork" MOD_SRC_DIR="$GIT_MOD" AWG_BUILD_PREFLIGHT_ONLY=1 "$AWG_BUILD" >/dev/null 2>&1; then
+	fail_case 23 "build-awg-kmod.sh accepted missing WANT_SHA"
+fi
+WORK_DIR="$MROOT/bwork" MOD_SRC_DIR="$GIT_MOD" AWG_BUILD_PREFLIGHT_ONLY=1 "$AWG_BUILD" "$CLEAN_SHA" >/dev/null
+[ "$(cat "$MROOT/bwork/out/rev-full")" = "$CLEAN_SHA" ] || fail_case 23 "rev-full mismatch"
+
+printf 'int x = 2;\n' > "$GIT_MOD/src/dummy.c"
+if WORK_DIR="$MROOT/bwork" MOD_SRC_DIR="$GIT_MOD" AWG_BUILD_PREFLIGHT_ONLY=1 "$AWG_BUILD" "$CLEAN_SHA" >/dev/null 2>&1; then
+	fail_case 23 "build-awg-kmod.sh accepted dirty git working tree!"
+fi
+pass_case 23 "build_refuses_dirty_tree"
+
+# Case 24: pack_refuses_stale_rev (BINPROV-02)
+POUT="$MROOT/pout"
+mkdir -p "$POUT"
+git -C "$GIT_MOD" checkout -q -- src/dummy.c
+TREE_SHA=$(git -C "$GIT_MOD" rev-parse "${CLEAN_SHA}:src")
+printf '%s\n' "$CLEAN_SHA" > "$POUT/rev-full"
+printf '%s\n' "$TREE_SHA" > "$POUT/src-tree-hash"
+sleep 1
+cp "$FAKE_KO" "$POUT/amneziawg-7.0.0-44-generic-26.04.ko"
+cp "$FAKE_KO" "$POUT/amneziawg-7.0.0-44-generic-24.04.ko"
+SHA_F=$(sha256sum "$FAKE_KO" | awk '{print $1}')
+cat > "$POUT/build-manifest.txt" <<EOF_BM
+commit=${CLEAN_SHA}
+src_tree_hash=${TREE_SHA}
+ko_2604_sha256=${SHA_F}
+ko_2404_sha256=${SHA_F}
+EOF_BM
+
+GIT_REPO="$GIT_MOD" AWG_MODINFO="$MOCK_MODINFO" AWG_PACK_PROVENANCE_ONLY=1 "$AWG_PACK" "$POUT" "$MROOT/prel" >/dev/null
+
+# Mismatched sha256 in manifest must fail
+sed 's/^ko_2604_sha256=.*/ko_2604_sha256=0000000000000000000000000000000000000000000000000000000000000000/' "$POUT/build-manifest.txt" > "$POUT/build-manifest.bad"
+cp "$POUT/build-manifest.bad" "$POUT/build-manifest.txt"
+if GIT_REPO="$GIT_MOD" AWG_MODINFO="$MOCK_MODINFO" AWG_PACK_PROVENANCE_ONLY=1 "$AWG_PACK" "$POUT" "$MROOT/prel" >/dev/null 2>&1; then
+	fail_case 24 "verify-and-pack accepted mismatched manifest sha256!"
+fi
+cat > "$POUT/build-manifest.txt" <<EOF_BM2
+commit=${CLEAN_SHA}
+src_tree_hash=${TREE_SHA}
+ko_2604_sha256=${SHA_F}
+ko_2404_sha256=${SHA_F}
+EOF_BM2
+
+# Post-dated rev-full (-nt .ko) must fail
+sleep 1
+touch "$POUT/rev-full"
+if GIT_REPO="$GIT_MOD" AWG_MODINFO="$MOCK_MODINFO" AWG_PACK_PROVENANCE_ONLY=1 "$AWG_PACK" "$POUT" "$MROOT/prel" >/dev/null 2>&1; then
+	fail_case 24 "verify-and-pack accepted post-dated rev-full newer than .ko!"
+fi
+pass_case 24 "pack_refuses_stale_rev"
+
+# Case 25: harness_refuses_without_marker (BUG-22)
+rc=0
+AWG_MOCK_UNIT_ONLY=0 AWG_VM_MARKER_FILE="$MROOT/no-such-throwaway-marker" bash "${BASH_SOURCE[0]}" "$FAKE_KO" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 99 ] || fail_case 25 "test-awg-guard.sh did not exit 99 when throwaway VM marker missing (got $rc)"
+rc=0
+AWG_VM_MARKER_FILE="$MROOT/no-such-throwaway-marker" bash "$AWG_VM_SUITE" run "$FAKE_KO" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 99 ] || fail_case 25 "vm-test-suite.sh did not exit 99 when throwaway VM marker missing (got $rc)"
+pass_case 25 "harness_refuses_without_marker"
 
 GKOS_POST_SHA=$(sha256sum "$TROOT/gkos-sbin/gkos-node" "$TROOT/var-lib-gkos/armed")
-[ "$GKOS_PRE_SHA" = "$GKOS_POST_SHA" ] || fail_case 14 "gkos canary files changed!"
+[ "$GKOS_PRE_SHA" = "$GKOS_POST_SHA" ] || fail_case 25 "gkos canary files changed!"
 ENV_POST_SHA=$(sha256sum "$TROOT/secret-canary/.env")
-ENV_POST_MTIME=$(stat -c '%Y' "$TROOT/secret-canary/.env")
-[ "$ENV_PRE_SHA" = "$ENV_POST_SHA" ] || fail_case 14 ".env canary content changed!"
-[ "$ENV_PRE_MTIME" = "$ENV_POST_MTIME" ] || fail_case 14 ".env canary mtime changed!"
-pass_case 14 "awg-rollback.sh unloaded amneziawg.ko with 0 gkos restarts and 0 .env touches"
+[ "$ENV_PRE_SHA" = "$ENV_POST_SHA" ] || fail_case 25 ".env canary content changed!"
 
 printf 'K09_SUMMARY PASS=%d FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

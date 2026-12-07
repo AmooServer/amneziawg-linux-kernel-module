@@ -2,7 +2,8 @@
 Description=AmooPG AmneziaWG Kernel Module Crash Guard
 DefaultDependencies=no
 RequiresMountsFor=/opt/amneziawg /var/lib/amneziawg
-After=local-fs.target systemd-modules-load.service
+Wants=modprobe@udp_tunnel.service modprobe@ip6_udp_tunnel.service modprobe@libcurve25519.service
+After=local-fs.target systemd-modules-load.service modprobe@udp_tunnel.service modprobe@ip6_udp_tunnel.service modprobe@libcurve25519.service
 Before=docker.service containerd.service shutdown.target
 Conflicts=shutdown.target
 
@@ -12,7 +13,7 @@ RemainAfterExit=yes
 ExecStart=/usr/local/sbin/awg-node guard-start
 ExecStop=/usr/local/sbin/awg-node guard-stop
 TimeoutStartSec=30
-TimeoutStopSec=30
+TimeoutStopSec=60
 
 [Install]
 WantedBy=multi-user.target

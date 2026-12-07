@@ -1,0 +1,46 @@
+# AmooPG Host Crash-Guard & Lifecycle Tools (`node/`)
+
+Host-side operational tooling for `amneziawg.ko` (`3.1.20261113-02-amoopg.2`). Manages **only** `amneziawg.ko` staged outside `/lib/modules` under `/opt/amneziawg/modules/<uname-r>/amneziawg.ko`, with zero modifications or interference to `gkos.ko`, `gkos-guard.service`, `wireguard.ko`, or container `.env` files.
+
+## Install & Upgrade
+
+```bash
+sudo ./awg-node install ./amneziawg-7.0.0-44-generic-26.04.ko
+# Or pre-stage for an installed but non-running kernel:
+sudo /usr/local/sbin/awg-node add-module ./amneziawg-7.0.0-45-generic-26.04.ko
+```
+
+`awg-node install`:
+1. Refuses installation if an official DKMS or distro `/lib/modules/.../amneziawg.ko*` exists (`A145-11`), and warns if legacy `awg` (`< v3`) or `awg-quick@*` units are present (`A145-07`).
+2. Copies the `.ko` into a root-only temporary directory, validates `modinfo` (`name`, `version`, `vermagic`), isolated slab/workqueue strings (`amneziawg_peer`, `amneziawg_allowedips_node`, `amneziawg_ratelimiter_entry`, `awg-kex-%s`, `awg-crypt-%s`), Ubuntu distro GCC watermark, and `>= 15` shared `modversions` symbol CRCs against host `wireguard.ko`, then atomically moves it into `/opt/amneziawg/modules/<uname-r>/`.
+3. Atomically installs `/usr/local/sbin/awg-node`, `/etc/modprobe.d/amneziawg.conf` (`blacklist amneziawg` + `install amneziawg /bin/false`), `awg-guard.service`, and `awg-guard-watch.{service,timer}`.
+4. Releases `/run/awg-node.lock` before calling `systemctl`, starts `awg-guard.service` + `awg-guard-watch.timer`, and verifies the unit is active, `/sys/module/amneziawg` is loaded with matching identity (`sha256` + `srcversion` + GNU `build-id`), and `/var/lib/amneziawg/armed` matches the current `boot_id`.
+
+## Status & Crash-Guard Semantics
+
+```bash
+sudo /usr/local/sbin/awg-node status
+```
+
+Reports `guard_state`, `guard_unit_active`, `module_loaded`, `param_enabled`, `staged_sha256`, `staged_srcversion`, `build_match`, `awg_link_count` (across all network namespaces), `last_event`, and `last_culprit`.
+
+- **Boot & Runtime Crash Protection**: `awg-guard.service` resolves `modinfo -F depends` via `modprobe` on cold boot, fsyncs `/var/lib/amneziawg/armed` (recording `boot_id`, `sha256`, `srcversion`, `build_id`) before `insmod`, and trips to `/var/lib/amneziawg/tripped` on unclean reboots or kernel `TAINT_DIE` (bit 7). `awg-guard-watch.timer` periodically checks `TAINT_DIE` at runtime, sets `/sys/module/amneziawg/parameters/enabled=N`, and attributes oops stack traces (`culprit=amneziawg|gkos|unknown`).
+- **Kernel Upgrades**: If the host boots into a new kernel without a staged `/opt/amneziawg/modules/<uname-r>/amneziawg.ko`, `awg-guard.service` exits `0` without arming or tripping so `docker.service` starts normally and `node` automatically falls back to embedded userspace `amneziawg-go`.
+- **Rearm / Enable / Disable**:
+  - `sudo awg-node disable`: writes `/var/lib/amneziawg/disabled` and sets `parameters/enabled=N`.
+  - `sudo awg-node enable` / `sudo awg-node rearm`: quarantines `disabled`/`tripped` under `/root/quarantine/` and activates via `systemctl restart awg-guard.service`.
+
+## Zero-`gkos`-Impact Rollback & Uninstall
+
+```bash
+sudo ./awg-rollback.sh
+sudo /usr/local/sbin/awg-node uninstall
+```
+
+`awg-rollback.sh` disables the kernel engine (`enabled=N`), sends `SIGTERM` **only** to `amneziawg` worker PIDs inside the node container's PID tree, waits for all `amneziawg` links across all network namespaces to drain, unloads `amneziawg.ko`, and verifies every former interface name has respawned as a `tun` device with its `gk:` alias (`ROLLBACK_OK userspace=active`).
+
+## Important Operational Limitations
+
+1. **`parameters/enabled` is a Node Selection Flag, Not a Data-Plane Kill Switch**: Writing `N` to `/sys/module/amneziawg/parameters/enabled` (via `awg-node disable` or a guard trip) instructs `AmooServer/node` probes and reconciliation paths not to select `amneziawg.ko` for new or respawned interfaces. Existing `amneziawg` netdevices continue forwarding traffic until retired by `node` or `awg-rollback.sh`.
+2. **Host-Wide Panic / Taint Coupling with `gkos-guard`**: Kernel `TAINT_DIE` (`/proc/sys/kernel/tainted` bit 7) and unclean-reboot (`boot_id`) signals are host-wide kernel properties. A hard kernel panic or oops caused by any kernel component on the host (`amneziawg.ko`, `gkos.ko`, or in-tree drivers) may trip both `awg-guard` and `gkos-guard` on the following boot (`panic` / `panic_on_oops` sysctls apply host-wide). When a non-fatal oops sets `TAINT_DIE`, `awg-node` scans the current boot's kernel log (`RIP:` / `Call Trace:`) and records best-effort attribution (`culprit=amneziawg|gkos|unknown`) in `/var/lib/amneziawg/tripped` and `awg-node status` to guide operator triage before running `awg-node rearm`.
+3. **Runtime Manual `systemctl stop awg-guard.service`**: While the OS is running (not `stopping`) and active `amneziawg` links exist in any network namespace (or `refcnt > 0`), `guard-stop` refuses destructive link deletion and `rmmod`, keeping `/var/lib/amneziawg/armed` intact (`last_event=... guard_stop_refused`). Use `awg-rollback.sh` first to drain interfaces cleanly onto userspace `amneziawg-go`.
