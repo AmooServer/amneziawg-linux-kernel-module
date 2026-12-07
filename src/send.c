@@ -249,7 +249,10 @@ static bool encrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair
 	padding = READ_ONCE(peer->device->transport_padding);
 	content_padding_addition = READ_ONCE(peer->device->content_padding_addition);
 
-	udp_window = padding + MESSAGE_MINIMUM_LENGTH + skb->len;
+	udp_window = min_t(unsigned int,
+			   (unsigned int)padding + MESSAGE_MINIMUM_LENGTH + skb->len,
+			   (unsigned int)padding + MESSAGE_MINIMUM_LENGTH +
+			   READ_ONCE(peer->device->dev->mtu));
 	if (READ_ONCE(peer->udp_window) < udp_window)
 		WRITE_ONCE(peer->udp_window, udp_window);
 
@@ -307,8 +310,10 @@ static bool encrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair
 	get_random_bytes(crypto, padding);
 
 	if (padding >= HEADER_PROTECTION_NONCE_SIZE &&
-	    awg_header_protection_init(&state, peer->device, crypto))
-		chacha20_crypt(&state, (u8*)header, (u8*)header, sizeof(*header));
+	    awg_header_protection_init(&state, peer->device, crypto)) {
+		chacha20_crypt(&state, (u8 *)header, (u8 *)header, sizeof(*header));
+		memzero_explicit(&state, sizeof(state));
+	}
 
 	/* Now we can encrypt the scattergather segments */
 	sg_init_table(sg, num_frags);
