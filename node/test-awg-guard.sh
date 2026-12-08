@@ -25,6 +25,10 @@ if [ "$MOCK_ONLY" != "1" ]; then
 		echo "FATAL: SAFETY_INTERLOCK: missing throwaway VM marker '${MARKER_FILE}'; refusing to run destructive guard suite on this host" >&2
 		exit 99
 	fi
+	if [ ! -f /etc/amoopg-throwaway-vm ] && { [ -d /sys/module/gkos ] || [ -d /sys/module/amneziawg ]; }; then
+		echo "FATAL: SAFETY_INTERLOCK: /sys/module/gkos or /sys/module/amneziawg loaded on host without /etc/amoopg-throwaway-vm" >&2
+		exit 99
+	fi
 	if [ "$(id -u)" -ne 0 ]; then
 		echo "test-awg-guard.sh: must run as root" >&2
 		exit 1
@@ -453,9 +457,10 @@ printf 'PPid:\t%s\n' "$MOCK_ROOT_PID" > "$MROOT/fake-proc/${MOCK_AWG_PID}/status
 printf 'PPid:\t%s\n' "$MOCK_ROOT_PID" > "$MROOT/fake-proc/${MOCK_GKOS_PID}/status"
 printf 'PPid:\t1\n' > "$MROOT/fake-proc/${MOCK_DECOY_PID}/status"
 
-printf '_PG_CORE_BACKEND=amneziawg\0' > "$MROOT/fake-proc/${MOCK_AWG_PID}/environ"
-printf '_PG_CORE_BACKEND=gamerkhaan\0' > "$MROOT/fake-proc/${MOCK_GKOS_PID}/environ"
-printf '_PG_CORE_BACKEND=amneziawg\0' > "$MROOT/fake-proc/${MOCK_DECOY_PID}/environ"
+printf '_PG_CORE_WORKER=1\0_PG_CORE_BACKEND=amneziawg\0' > "$MROOT/fake-proc/${MOCK_AWG_PID}/environ"
+# HOST-R3-03: v1.14.10 non-AWG workers carry _PG_CORE_WORKER=1 WITHOUT _PG_CORE_BACKEND=gamerkhaan!
+printf '_PG_CORE_WORKER=1\0' > "$MROOT/fake-proc/${MOCK_GKOS_PID}/environ"
+printf '_PG_CORE_WORKER=1\0_PG_CORE_BACKEND=amneziawg\0' > "$MROOT/fake-proc/${MOCK_DECOY_PID}/environ"
 
 printf '%s (node) S %s 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 99111 0\n' "$MOCK_AWG_PID" "$MOCK_ROOT_PID" > "$MROOT/fake-proc/${MOCK_AWG_PID}/stat"
 printf '%s (node) S %s 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 88222 0\n' "$MOCK_GKOS_PID" "$MOCK_ROOT_PID" > "$MROOT/fake-proc/${MOCK_GKOS_PID}/stat"
@@ -527,6 +532,7 @@ RB_OUT=$(AWG_ALLOW_NONROOT_TEST=1 \
 	AWG_ROLLBACK_TUN_WAIT_SEC=2 \
 	"$AWG_ROLLBACK")
 printf '%s\n' "$RB_OUT" | grep -Fq 'ROLLBACK_OK userspace=active amneziawg_ko=unloaded' || fail_case 14 "missing ROLLBACK_OK output"
+printf '%s\n' "$RB_OUT" | grep -Fq "gkos_pid=${MOCK_GKOS_PID}" || fail_case 14 "non-AWG _PG_CORE_WORKER=1 PID not tracked in rollback output: $RB_OUT"
 [ ! -d "$RB_SYS" ] || fail_case 14 "fake sysfs module not unloaded"
 [ -f "$MROOT/rb-state/disabled" ] || fail_case 14 "disabled marker missing"
 kill -0 "$MOCK_GKOS_PID" 2>/dev/null || fail_case 14 "gkos worker killed!"
@@ -542,7 +548,23 @@ RB_OUT2=$(AWG_ALLOW_NONROOT_TEST=1 \
 	AWG_IP="$MOCK_RB_IP" \
 	AWG_NSENTER=/bin/false \
 	"$AWG_ROLLBACK")
-printf '%s\n' "$RB_OUT2" | grep -Fq 'noop=true' || fail_case 14 "idempotent second rollback did not report noop=true"
+printf '%s\n' "$RB_OUT2" | grep -Fq 'amneziawg_ko=unloaded noop=true' || fail_case 14 "idempotent second rollback did not report amneziawg_ko=unloaded noop=true"
+
+# HOST-R3-08: When 0 links exist but module refcnt > 0 prevents unload, no-op path must report amneziawg_ko=loaded_disabled!
+mkdir -p "$RB_SYS/parameters"
+printf '1\n' > "$RB_SYS/refcnt"
+printf 'Y\n' > "$RB_SYS/parameters/enabled"
+printf 'none\n' > "$RB_LINK_STATE"
+RB_OUT_LD=$(AWG_ALLOW_NONROOT_TEST=1 \
+	AWG_NODE_BIN="$MOCK_RB_NODE" \
+	AWG_SYS_MODULE_DIR="$RB_SYS" \
+	AWG_PROC_DIR="$MROOT/fake-proc" \
+	AWG_RUN_NETNS_DIR="$MROOT/fake-netns" \
+	AWG_CONTAINER_PID="$MOCK_ROOT_PID" \
+	AWG_IP="$MOCK_RB_IP" \
+	AWG_NSENTER=/bin/false \
+	"$AWG_ROLLBACK")
+printf '%s\n' "$RB_OUT_LD" | grep -Fq 'amneziawg_ko=loaded_disabled noop=true' || fail_case 14 "no-op with pinned module did not report amneziawg_ko=loaded_disabled: $RB_OUT_LD"
 
 # Verify exit 7 (RECONCILE_REQUIRED) when former interface does not respawn as tun with gk: alias
 mkdir -p "$RB_SYS/parameters"
@@ -771,6 +793,24 @@ EOF_DC
 rm -f "$MROOT/state/tripped"
 run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_DMESG_FILE="$DMESG_C" AWG_IP=/bin/true "$AWG_NODE" guard-watch >/dev/null 2>&1
 grep -Fx 'culprit=unknown' "$MROOT/state/tripped" >/dev/null || fail_case 22 "failed to attribute unrelated oops as unknown"
+
+# HOST-R3-04: >100KB log with an earlier [amneziawg] BUG followed by 100KB filler and a final [gkos] BUG
+# plus a trailing non-fault [amneziawg] line must NOT hit SIGPIPE and must attribute to the LAST fault (gkos)!
+DMESG_LARGE="$MROOT/dmesg-large.log"
+{
+	printf '[   10.001] BUG: earlier fault\n'
+	printf '[   10.002] RIP: 0010:prepare_skb_header+0x44/0x120 [amneziawg]\n'
+	printf '[   10.003] ---[ end trace 0000000000000001 ]---\n'
+	awk 'BEGIN { for (i = 0; i < 1600; i++) printf "[   50.%04d] net_ratelimit:filler_kernel_log_line_padding_0123456789abcdef0123456789\n", i }'
+	printf '[  200.001] BUG: unable to handle page fault in latest oops\n'
+	printf '[  200.002] Modules linked in: amneziawg(OE) gkos(OE) wireguard\n'
+	printf '[  200.003] RIP: 0010:gkos_rx_poll+0x20/0x90 [gkos]\n'
+	printf '[  200.004] ---[ end trace 0000000000000002 ]---\n'
+	printf '[  205.000] amneziawg: routine info line mentioning [amneziawg] after end trace\n'
+} > "$DMESG_LARGE"
+rm -f "$MROOT/state/tripped"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_DMESG_FILE="$DMESG_LARGE" AWG_IP=/bin/true "$AWG_NODE" guard-watch >/dev/null 2>&1
+grep -Fx 'culprit=gkos' "$MROOT/state/tripped" >/dev/null || fail_case 22 "failed to slice >100KB log to last [gkos] fault block"
 printf '0\n' > "$MROOT/tainted"
 pass_case 22 "guard_oops_attribution"
 
@@ -847,10 +887,92 @@ AWG_VM_MARKER_FILE="$MROOT/no-such-throwaway-marker" bash "$AWG_VM_SUITE" run "$
 [ "$rc" -eq 99 ] || fail_case 25 "vm-test-suite.sh did not exit 99 when throwaway VM marker missing (got $rc)"
 pass_case 25 "harness_refuses_without_marker"
 
+# Case 26: guard_watch_reattaches_inactive_unit (HOST-R3-01)
+rm -rf "$MROOT/sys-awg" "$MROOT/state"/* "$MROOT/opt"/*
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_INSMOD="$MOCK_INSMOD_OK" AWG_IP=/bin/true "$AWG_NODE" install "$FAKE_KO" >/dev/null 2>&1
+SC26_LOG="$MROOT/sc26.log"
+: > "$SC26_LOG"
+MOCK_SC26="$MROOT/bin/mock-sc26"
+cat > "$MOCK_SC26" <<EOF_SC26
+#!/usr/bin/env bash
+case "\${1:-}" in
+	is-active)
+		exit 3
+		;;
+	is-system-running)
+		echo "\${MOCK_SC26_STATE:-running}"
+		exit 0
+		;;
+	--no-block)
+		# Verify flock fd 9 was released BEFORE systemctl --no-block start!
+		(
+			exec 8>"$MROOT/awg-node.lock"
+			flock -n 8 || exit 91
+		) || exit 91
+		printf '%s\n' "\$*" >> "$SC26_LOG"
+		exit 0
+		;;
+	*)
+		exit 0
+		;;
+esac
+EOF_SC26
+chmod 0755 "$MOCK_SC26"
+
+# Must NOT re-attach when system is 'stopping'
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=0 MOCK_SC26_STATE=stopping AWG_SYSTEMCTL="$MOCK_SC26" AWG_IP=/bin/true "$AWG_NODE" guard-watch >/dev/null 2>&1
+[ ! -s "$SC26_LOG" ] || fail_case 26 "guard-watch re-attached while system was stopping!"
+
+# Must NOT re-attach when disabled or tripped exists
+touch "$MROOT/state/disabled"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=0 MOCK_SC26_STATE=running AWG_SYSTEMCTL="$MOCK_SC26" AWG_IP=/bin/true "$AWG_NODE" guard-watch >/dev/null 2>&1
+[ ! -s "$SC26_LOG" ] || fail_case 26 "guard-watch re-attached while disabled!"
+rm -f "$MROOT/state/disabled"
+
+touch "$MROOT/state/tripped"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=0 MOCK_SC26_STATE=running AWG_SYSTEMCTL="$MOCK_SC26" AWG_IP=/bin/true "$AWG_NODE" guard-watch >/dev/null 2>&1
+[ ! -s "$SC26_LOG" ] || fail_case 26 "guard-watch re-attached while tripped!"
+rm -f "$MROOT/state/tripped"
+
+# Must re-attach via 'systemctl --no-block start awg-guard.service' when armed + loaded + inactive + running
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=0 MOCK_SC26_STATE=running AWG_SYSTEMCTL="$MOCK_SC26" AWG_IP=/bin/true "$AWG_NODE" guard-watch >/dev/null 2>&1
+grep -Fx -- '--no-block start awg-guard.service' "$SC26_LOG" >/dev/null || fail_case 26 "guard-watch did not invoke systemctl --no-block start awg-guard.service"
+grep -Fq 'guard_watch_reattached' "$MROOT/state/last_event" || fail_case 26 "missing guard_watch_reattached event"
+pass_case 26 "guard_watch_reattaches_inactive_unit"
+
+# Case 27: guard_sha256_identity_without_readelf (HOST-R3-02)
+FAKE_KO_V2="$MROOT/fake-amneziawg-v2.ko"
+cp "$FAKE_KO" "$FAKE_KO_V2"
+printf '# header-only rebuild with identical srcversion\n' >> "$FAKE_KO_V2"
+RM27_LOG="$MROOT/rm27.log"
+: > "$RM27_LOG"
+MOCK_RM27="$MROOT/bin/mock-rm27"
+cat > "$MOCK_RM27" <<EOF_RM27
+#!/usr/bin/env bash
+printf 'RMMOD\n' >> "$RM27_LOG"
+rm -rf "$MROOT/sys-awg"
+exit 0
+EOF_RM27
+chmod 0755 "$MOCK_RM27"
+
+rm -f "$MROOT/sys-awg/notes/.note.gnu.build-id"
+# Simulate staged .ko replaced on disk with FAKE_KO_V2 (same srcversion, different sha256) without readelf
+cp "$FAKE_KO_V2" "$MROOT/opt/modules/7.0.0-44-generic/amneziawg.ko"
+(cd "$MROOT/opt/modules/7.0.0-44-generic" && sha256sum amneziawg.ko > amneziawg.ko.sha256)
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_READELF=/nonexistent/readelf AWG_IP=/bin/true "$AWG_NODE" status | grep -Fx 'build_match=no' >/dev/null || fail_case 27 "status did not report build_match=no on armed sha256 mismatch without readelf"
+
+# Restore staged v1 so we test full 'install FAKE_KO_V2' replacing loaded v1 (same srcversion, different sha256, no readelf)
+cp "$FAKE_KO" "$MROOT/opt/modules/7.0.0-44-generic/amneziawg.ko"
+(cd "$MROOT/opt/modules/7.0.0-44-generic" && sha256sum amneziawg.ko > amneziawg.ko.sha256)
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_READELF=/nonexistent/readelf AWG_RMMOD="$MOCK_RM27" AWG_INSMOD="$MOCK_INSMOD_OK" AWG_IP=/bin/true "$AWG_NODE" install "$FAKE_KO_V2" >/dev/null 2>&1
+grep -Fx 'RMMOD' "$RM27_LOG" >/dev/null || fail_case 27 "install did not rmmod idle module with mismatched sha256 when readelf absent"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_READELF=/nonexistent/readelf AWG_IP=/bin/true "$AWG_NODE" status | grep -Fx 'build_match=yes' >/dev/null || fail_case 27 "status build_match != yes after install of FAKE_KO_V2"
+pass_case 27 "guard_sha256_identity_without_readelf"
+
 GKOS_POST_SHA=$(sha256sum "$TROOT/gkos-sbin/gkos-node" "$TROOT/var-lib-gkos/armed")
-[ "$GKOS_PRE_SHA" = "$GKOS_POST_SHA" ] || fail_case 25 "gkos canary files changed!"
+[ "$GKOS_PRE_SHA" = "$GKOS_POST_SHA" ] || fail_case 27 "gkos canary files changed!"
 ENV_POST_SHA=$(sha256sum "$TROOT/secret-canary/.env")
-[ "$ENV_PRE_SHA" = "$ENV_POST_SHA" ] || fail_case 25 ".env canary content changed!"
+[ "$ENV_PRE_SHA" = "$ENV_POST_SHA" ] || fail_case 27 ".env canary content changed!"
 
 printf 'K09_SUMMARY PASS=%d FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

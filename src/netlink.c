@@ -29,6 +29,8 @@
 #include <linux/byteorder/generic.h>
 
 #define AWG_MAX_ISPEC_LEN 1200
+#define AWG_MAX_ISPEC_PKT_SIZE 1200
+#define AWG_MAX_ISPEC_TOTAL_NLA_LEN 3400
 #define AWG_MAX_PADDING_LEN 1024
 #define AWG_MAX_JMAX 1280
 #define AWG_MAX_JC 128
@@ -921,23 +923,81 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 		goto out;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(ispec_attrs); ++i) {
-		const char *istr;
+	if (info->attrs[WGDEVICE_A_REJECT_AFTER_TIME] ||
+	    info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT] ||
+	    info->attrs[WGDEVICE_A_REKEY_TIMEOUT]) {
+		u16_range_t new_rekey_to = info->attrs[WGDEVICE_A_REKEY_TIMEOUT] ?
+			nla_get_u32(info->attrs[WGDEVICE_A_REKEY_TIMEOUT]) :
+			READ_ONCE(wg->rekey_timeout);
+		u16_range_t new_reject = info->attrs[WGDEVICE_A_REJECT_AFTER_TIME] ?
+			nla_get_u32(info->attrs[WGDEVICE_A_REJECT_AFTER_TIME]) :
+			READ_ONCE(wg->reject_after_time);
+		u16_range_t new_keepalive = info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT] ?
+			nla_get_u32(info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT]) :
+			READ_ONCE(wg->keepalive_timeout);
+		u32 eff_reject_lo = !u16_range_is_zero(new_reject) ?
+			u16_range_lo(new_reject) : REJECT_AFTER_TIME;
+		u32 eff_keep_hi = !u16_range_is_zero(new_keepalive) ?
+			u16_range_hi(new_keepalive) : KEEPALIVE_TIMEOUT;
+		u32 eff_rekey_hi = !u16_range_is_zero(new_rekey_to) ?
+			u16_range_hi(new_rekey_to) : REKEY_TIMEOUT;
 
-		if (!info->attrs[ispec_attrs[i]])
-			continue;
-		istr = nla_data(info->attrs[ispec_attrs[i]]);
-		if (strnlen(istr, AWG_MAX_ISPEC_LEN + 1) > AWG_MAX_ISPEC_LEN) {
+		if (eff_reject_lo <= eff_keep_hi + eff_rekey_hi) {
+			net_dbg_ratelimited(
+				"%s: reject_after_time (%u) must exceed keepalive_timeout + rekey_timeout (%u)\n",
+				wg->dev->name, eff_reject_lo,
+				eff_keep_hi + eff_rekey_hi);
 			ret = -EINVAL;
 			goto out;
 		}
-		ret = jp_spec_build(&tmp_ispecs[i], istr);
-		if (ret) {
-			net_dbg_ratelimited("%s: I%d-packet invalid format\n",
-					    wg->dev->name, i + 1);
+	}
+
+	{
+		size_t total_ispec_nla = 0;
+
+		for (i = 0; i < ARRAY_SIZE(ispec_attrs); ++i) {
+			const char *eff_desc;
+
+			if (info->attrs[ispec_attrs[i]]) {
+				const char *istr = nla_data(info->attrs[ispec_attrs[i]]);
+
+				if (strnlen(istr, AWG_MAX_ISPEC_LEN + 1) > AWG_MAX_ISPEC_LEN) {
+					ret = -EINVAL;
+					goto out;
+				}
+				ret = jp_spec_build(&tmp_ispecs[i], istr);
+				if (ret) {
+					net_dbg_ratelimited("%s: I%d-packet invalid format\n",
+							    wg->dev->name, i + 1);
+					goto out;
+				}
+				if (tmp_ispecs[i].pkt_size > AWG_MAX_ISPEC_PKT_SIZE) {
+					net_dbg_ratelimited(
+						"%s: I%d-packet expanded size (%d) exceeds %d\n",
+						wg->dev->name, i + 1,
+						tmp_ispecs[i].pkt_size,
+						AWG_MAX_ISPEC_PKT_SIZE);
+					ret = -EINVAL;
+					goto out;
+				}
+				has_ispec[i] = true;
+				eff_desc = tmp_ispecs[i].desc;
+			} else {
+				eff_desc = wg->ispecs[i].desc;
+			}
+
+			if (eff_desc)
+				total_ispec_nla += nla_total_size(strlen(eff_desc) + 1);
+		}
+
+		if (total_ispec_nla > AWG_MAX_ISPEC_TOTAL_NLA_LEN) {
+			net_dbg_ratelimited(
+				"%s: total I1-I5 netlink attribute size (%zu) exceeds %d\n",
+				wg->dev->name, total_ispec_nla,
+				AWG_MAX_ISPEC_TOTAL_NLA_LEN);
+			ret = -EINVAL;
 			goto out;
 		}
-		has_ispec[i] = true;
 	}
 
 	if (info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY] && has_protection) {

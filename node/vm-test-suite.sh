@@ -19,6 +19,10 @@ enforce_throwaway_vm_interlock() {
 		echo "FATAL: SAFETY_INTERLOCK: missing throwaway VM marker '${marker}'; refusing to run destructive VM kernel suite on this host" >&2
 		exit 99
 	fi
+	if [ ! -f /etc/amoopg-throwaway-vm ] && { [ -d /sys/module/gkos ] || [ -d /sys/module/amneziawg ]; }; then
+		echo "FATAL: SAFETY_INTERLOCK: /sys/module/gkos or /sys/module/amneziawg loaded on host without /etc/amoopg-throwaway-vm" >&2
+		exit 99
+	fi
 	if command -v systemctl >/dev/null 2>&1; then
 		if systemctl is-active --quiet docker.service 2>/dev/null || \
 		   systemctl is-active --quiet gkos-guard.service 2>/dev/null; then
@@ -229,7 +233,7 @@ static int resolve_family(int fd, const char *family_name) {
 	nlh->nlmsg_len = (uint32_t)b.len;
 
 	if (send(fd, b.data, b.len, 0) < 0) return -errno;
-	uint8_t rx[4096];
+	uint8_t rx[1024];
 	int fam_id = -ENOENT;
 	for (;;) {
 		ssize_t n = recv(fd, rx, sizeof(rx), 0);
@@ -393,6 +397,14 @@ static int do_set(int fd, int fam_id, uint8_t ver, int argc, char **argv) {
 			uint32_t r = 0;
 			parse_range16(val, &r);
 			put_u32(&b, WGDEVICE_A_REKEY_TIMEOUT, r);
+		} else if (!strcmp(key, "reject_after_time")) {
+			uint32_t r = 0;
+			parse_range16(val, &r);
+			put_u32(&b, WGDEVICE_A_REJECT_AFTER_TIME, r);
+		} else if (!strcmp(key, "keepalive_timeout")) {
+			uint32_t r = 0;
+			parse_range16(val, &r);
+			put_u32(&b, WGDEVICE_A_KEEPALIVE_TIMEOUT, r);
 		} else if (!strcmp(key, "i1") || !strcmp(key, "i2") || !strcmp(key, "i3") || !strcmp(key, "i4") || !strcmp(key, "i5")) {
 			uint16_t t = WGDEVICE_A_I1 + (uint16_t)(key[1] - '1');
 			put_str(&b, t, val);
@@ -441,7 +453,8 @@ static int do_get_sized(int fd, int fam_id, uint8_t ver, const char *ifname, siz
 
 	uint16_t port = 0, s4 = 0, jmin = 0, jmax = 0;
 	int has_i1 = 0, has_hpkey = 0;
-	int frames = 0, dev_hdrs = 0, peer_cnt = 0;
+	int frames = 0, dev_hdrs = 0, peer_cnt = 0, frame1_peers = 0;
+	uint8_t seen_pubkeys[512][32];
 	char pubhex[65] = "none", i1_str[1400] = "";
 	uint64_t rx_bytes = 0, tx_bytes = 0;
 
@@ -460,10 +473,10 @@ static int do_get_sized(int fd, int fam_id, uint8_t ver, const char *ifname, siz
 				int err = *(int *)NLMSG_DATA(h);
 				free(rx);
 				if (err < 0) return err;
-				printf("port=%u\npubkey=%s\ns4=%u\njmin=%u\njmax=%u\nhas_i1=%d\ni1=%s\nhas_hpkey=%d\nrx_bytes=%llu\ntx_bytes=%llu\nframes=%d\ndev_hdrs=%d\npeers=%d\n",
+				printf("port=%u\npubkey=%s\ns4=%u\njmin=%u\njmax=%u\nhas_i1=%d\ni1=%s\nhas_hpkey=%d\nrx_bytes=%llu\ntx_bytes=%llu\nframes=%d\ndev_hdrs=%d\npeers=%d\nframe1_peers=%d\n",
 				       port, pubhex, s4, jmin, jmax, has_i1, i1_str, has_hpkey,
 				       (unsigned long long)rx_bytes, (unsigned long long)tx_bytes,
-				       frames, dev_hdrs, peer_cnt);
+				       frames, dev_hdrs, peer_cnt, frame1_peers);
 				return 0;
 			}
 			if (h->nlmsg_type == NLMSG_ERROR) {
@@ -504,7 +517,8 @@ static int do_get_sized(int fd, int fam_id, uint8_t ver, const char *ifname, siz
 					while (prem >= sizeof(struct nlattr)) {
 						struct nlattr *pa = (struct nlattr *)pp;
 						if (pa->nla_len < sizeof(*pa) || pa->nla_len > prem) break;
-						peer_cnt++;
+						int has_pk = 0;
+						uint8_t pk[32];
 						uint8_t *pq = (uint8_t *)pa + sizeof(*pa);
 						size_t qrem = pa->nla_len - sizeof(*pa);
 						while (qrem >= sizeof(struct nlattr)) {
@@ -513,12 +527,31 @@ static int do_get_sized(int fd, int fam_id, uint8_t ver, const char *ifname, siz
 							uint16_t qt = qa->nla_type & NLA_TYPE_MASK;
 							uint8_t *qv = (uint8_t *)qa + sizeof(*qa);
 							size_t qlen = qa->nla_len - sizeof(*qa);
-							if (qt == WGPEER_A_RX_BYTES && qlen >= 8) rx_bytes += *(uint64_t *)qv;
+							if (qt == WGPEER_A_PUBLIC_KEY && qlen == 32) {
+								memcpy(pk, qv, 32);
+								has_pk = 1;
+							} else if (qt == WGPEER_A_RX_BYTES && qlen >= 8) rx_bytes += *(uint64_t *)qv;
 							else if (qt == WGPEER_A_TX_BYTES && qlen >= 8) tx_bytes += *(uint64_t *)qv;
 							size_t qstep = NL_ALIGN(qa->nla_len);
 							if (qstep > qrem) break;
 							pq += qstep;
 							qrem -= qstep;
+						}
+						if (has_pk) {
+							int dup = 0;
+							for (int k = 0; k < peer_cnt; k++) {
+								if (!memcmp(seen_pubkeys[k], pk, 32)) {
+									dup = 1;
+									break;
+								}
+							}
+							if (!dup && peer_cnt < 512) {
+								memcpy(seen_pubkeys[peer_cnt++], pk, 32);
+								if (frames == 1) frame1_peers++;
+							}
+						} else {
+							peer_cnt++;
+							if (frames == 1) frame1_peers++;
 						}
 						size_t pstep = NL_ALIGN(pa->nla_len);
 						if (pstep > prem) break;
@@ -537,7 +570,7 @@ static int do_get_sized(int fd, int fam_id, uint8_t ver, const char *ifname, siz
 
 int main(int argc, char **argv) {
 	if (argc < 3) {
-		fprintf(stderr, "usage: awg_nl_helper <set|get|get-4k|set-wg> <ifname> [k=v ...]\n");
+		fprintf(stderr, "usage: awg_nl_helper <set|get|get-4k|get-buf|set-wg> <ifname> [k=v ...]\n");
 		return 2;
 	}
 	const char *cmd = argv[1];
@@ -556,7 +589,9 @@ int main(int argc, char **argv) {
 	if (!strcmp(cmd, "get"))
 		rc = do_get_sized(fd, fam_id, ver, argv[2], 65536);
 	else if (!strcmp(cmd, "get-4k"))
-		rc = do_get_sized(fd, fam_id, ver, argv[2], 4096);
+		rc = do_get_sized(fd, fam_id, ver, argv[2], 3776);
+	else if (!strcmp(cmd, "get-buf") && argc >= 4)
+		rc = do_get_sized(fd, fam_id, ver, argv[2], (size_t)strtoul(argv[3], NULL, 10));
 	else
 		rc = do_set(fd, fam_id, ver, argc - 2, argv + 2);
 	close(fd);
@@ -610,6 +645,7 @@ if [ -z "$AWG_NL_HELPER" ] || [ ! -x "$AWG_NL_HELPER" ]; then
 fi
 
 PASS=0
+AWG_VM_STAGE="${AWG_VM_STAGE:-all}"
 ok_k() {
 	PASS=$(( PASS + 1 ))
 	printf 'OK %s %s\n' "$1" "$2"
@@ -645,6 +681,7 @@ rand_hex32() {
 
 dmesg -C 2>/dev/null || true
 
+if [ "$AWG_VM_STAGE" = "all" ] || [ "$AWG_VM_STAGE" = "1" ]; then
 # ==============================================================================
 # K10: Cold-Boot awg-node guard-start BEFORE modprobe wireguard (BUG-02)
 # ==============================================================================
@@ -696,6 +733,13 @@ AWG_SKIP_SYSTEMCTL=1 \
 [ ! -d /sys/module/amneziawg ] || fail_k K10 "guard-stop after K10 did not unload amneziawg.ko"
 assert_zero_dmesg_warns K10
 ok_k K10 "cold-boot guard-start auto-resolved modinfo dependencies before wireguard load"
+
+else
+	modprobe udp_tunnel 2>/dev/null || true
+	modprobe ip6_udp_tunnel 2>/dev/null || true
+	modprobe libcurve25519 2>/dev/null || true
+	/sbin/insmod "$AWG_KO"
+fi
 
 # ==============================================================================
 # K01: Triple-Module slab_nomerge Coexistence (wireguard.ko + gkos.ko + amneziawg.ko)
@@ -825,6 +869,7 @@ ip netns exec ns_cli ping -c 3 -W 3 10.66.0.1 >/dev/null || fail_k K02 "outer IP
 assert_zero_dmesg_warns K02
 ok_k K02 "standard profile + ranged-header profile + I1/HeaderProtectionKey dual-stack verified"
 
+if [ "$AWG_VM_STAGE" = "all" ] || [ "$AWG_VM_STAGE" = "1" ]; then
 # ==============================================================================
 # K11: i_packet_vectors Grammar Parity & Invalid Rejection (BUG-15 + KSRC-04)
 # ==============================================================================
@@ -873,17 +918,18 @@ assert_zero_dmesg_warns K11
 ok_k K11 "all amneziawg-go v3.1.20261116 I-packet grammar vectors and KSRC-04 atomicity verified"
 
 # ==============================================================================
-# K12: Netlink Dump Forward Progress with Three 1150-Byte <b> Tags & 4096B Recv Buf (BUG-16)
+# K12: Netlink Dump Zero-Peer-Frame-1 Forward Progress Proof (BUG-16 / KSRC-R3-01)
 # ==============================================================================
-# Three 1150B tags (~3450B + ~200B device attrs = ~3650B) fit in frame 1 of a 4096B skb,
-# leaving <130B so zero peers fit in frame 1; without ctx->device_sent forward progress,
-# frame 2 re-emits the device header forever (-ELOOP).
-HEX_1144=$(printf 'a5%.0s' $(seq 1 572))
-TAG_1150="<b 0x${HEX_1144}>"
-[ "${#TAG_1150}" -eq 1150 ] || fail_k K12 "expected 1150-byte tag, got ${#TAG_1150}"
+# Three 1120B tags (3 * 1128B NLA = 3384B <= 3400B budget) + ~336B device header = 3720B
+# inside a 3776B NLMSG_GOODSIZE dump skb, leaving 56B (< 172B minimum peer nest) so ZERO
+# peers fit in frame 1 (frame1_peers=0); without ctx->device_sent forward progress, frame 2
+# re-emits the device header forever (-ELOOP).
+HEX_1114=$(printf 'a5%.0s' $(seq 1 557))
+TAG_1120="<b 0x${HEX_1114}>"
+[ "${#TAG_1120}" -eq 1120 ] || fail_k K12 "expected 1120-byte tag, got ${#TAG_1120}"
 
-ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 "i1=${TAG_1150}" "i2=${TAG_1150}" "i3=${TAG_1150}"
-# Add 24 extra peers (25 total) to force multi-frame 4096-byte dump pagination after zero-peer frame 1
+ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 "i1=${TAG_1120}" "i2=${TAG_1120}" "i3=${TAG_1120}"
+# Add 24 extra peers (25 unique peers total) to force multi-frame pagination after zero-peer frame 1
 EXTRA_ARGS=()
 for p_idx in $(seq 1 24); do
 	PK_TMP=$(rand_hex32)
@@ -894,10 +940,11 @@ ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 "${EXTRA_ARGS[@]}"
 rc=0
 DUMP_4K_OUT=$(ip netns exec ns_srv "$AWG_NL_HELPER" get-4k awg0) || rc=$?
 if [ "$rc" -ne 0 ]; then
-	fail_k K12 "get-4k failed with rc=${rc} (expected 0 DONE without loop): $DUMP_4K_OUT"
+	fail_k K12 "get-4k (3776B NLMSG_GOODSIZE) failed with rc=${rc} (expected 0 DONE): $DUMP_4K_OUT"
 fi
-printf '%s\n' "$DUMP_4K_OUT" | grep -Fqx 'dev_hdrs=1' || fail_k K12 "device header emitted != 1 time across multi-frame dump: $DUMP_4K_OUT"
-printf '%s\n' "$DUMP_4K_OUT" | grep -Fqx 'peers=25' || fail_k K12 "expected 25 peers in multi-frame dump: $DUMP_4K_OUT"
+grep -Fqx 'dev_hdrs=1' <<< "$DUMP_4K_OUT" || fail_k K12 "device header emitted != 1 time across multi-frame dump: $DUMP_4K_OUT"
+grep -Fqx 'frame1_peers=0' <<< "$DUMP_4K_OUT" || fail_k K12 "expected frame1_peers=0 to exercise BUG-16 zero-peer frame 1 path: $DUMP_4K_OUT"
+grep -Fqx 'peers=25' <<< "$DUMP_4K_OUT" || fail_k K12 "expected 25 unique coalesced peers in multi-frame dump: $DUMP_4K_OUT"
 
 # Restore single client peer and clear large I1..I3
 ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 "i1=" "i2=" "i3=" replace_peers=1 \
@@ -905,7 +952,7 @@ ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 "i1=" "i2=" "i3=" replace_peers=1
 ip netns exec ns_cli "$AWG_NL_HELPER" set awg0 replace_peers=1 \
 	"peer=${PUB_S}" endpoint=172.31.0.1:41131 aip4=10.66.0.1/32 aip6=fd66::1/128 keepalive=5
 assert_zero_dmesg_warns K12
-ok_k K12 "4096-byte dump with two 907-byte <b> tags + multi-frame peers emitted device header once without loop"
+ok_k K12 "3776B NLMSG_GOODSIZE dump with three 1120B <b> tags proved frame1_peers=0, dev_hdrs=1, peers=25 without loop"
 
 # ==============================================================================
 # K13: Header Protection in NET_RX Softirq + Fresh Handshake Check (BUG-17)
@@ -925,6 +972,16 @@ ip netns exec ns_srv ping -6 -c 5 -i 0.01 -W 3 fd66::2 >/dev/null || fail_k K13 
 assert_zero_dmesg_warns K13
 ok_k K13 "RCU header protection in NET_RX softirq + fresh handshake passed (${LOCKDEP_MSG:=$(lockdep_note)})"
 
+fi
+if [ "$AWG_VM_STAGE" = "1" ]; then
+	ip netns del ns_srv 2>/dev/null || true
+	ip netns del ns_cli 2>/dev/null || true
+	/sbin/rmmod amneziawg 2>/dev/null || true
+	printf 'VM_SUITE_SUMMARY PASS=%d FAIL=0 STAGE=1\n' "$PASS"
+	exit 0
+fi
+
+if [ "$AWG_VM_STAGE" = "all" ] || [ "$AWG_VM_STAGE" = "2" ]; then
 # ==============================================================================
 # K14: Header Protection Key Rotation & Clearing Under Live Traffic Flood (BUG-17)
 # ==============================================================================
@@ -932,11 +989,11 @@ HP_K1=$(rand_hex32)
 HP_K2=$(rand_hex32)
 HP_K3=$(rand_hex32)
 
-(
+ip netns exec ns_cli bash -c '
 	for _ in $(seq 1 250); do
-		ip netns exec ns_cli ping -c 1 -W 1 -s 256 10.66.0.1 >/dev/null 2>&1 || true
+		ping -c 1 -W 1 -s 256 10.66.0.1 >/dev/null 2>&1 || true
 	done
-) &
+' &
 BG_K14_FLOOD=$!
 
 for _ in $(seq 1 25); do
@@ -956,6 +1013,15 @@ ip netns exec ns_cli "$AWG_NL_HELPER" set awg0 s1=16 s2=20 s3=12 s4=24 "hpkey=${
 ip netns exec ns_cli ping -c 3 -W 3 10.66.0.1 >/dev/null || fail_k K14 "traffic did not recover after rapid HP rotation flood"
 assert_zero_dmesg_warns K14
 ok_k K14 "rapid RCU HeaderProtectionKey rotation/clear under live traffic flood passed ($(lockdep_note))"
+
+fi
+if [ "$AWG_VM_STAGE" = "2" ]; then
+	ip netns del ns_srv 2>/dev/null || true
+	ip netns del ns_cli 2>/dev/null || true
+	/sbin/rmmod amneziawg 2>/dev/null || true
+	printf 'VM_SUITE_SUMMARY PASS=%d FAIL=0 STAGE=2\n' "$PASS"
+	exit 0
+fi
 
 # ==============================================================================
 # K03: Live I1..I5 Mutation, Invalid Syntax Atomicity & "" Clearing Race (735cffbc)
@@ -1076,8 +1142,26 @@ ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 s4=40 "i1=${OVERSIZED_I}" >/dev/n
 [ "$rc" -eq 22 ] || fail_k K06 "oversized >1200B I1 did not return EINVAL (got $rc)"
 ip netns exec ns_srv "$AWG_NL_HELPER" get awg0 | grep -Fqx 's4=24' || fail_k K06 "partial mutation occurred on KSRC-07 upper-bound failure"
 
+# 6) Expanded I-packet payload cap <= 1200B & timer invariant (KSRC-R3-02) + summed I1..I5 NLA wire cap <= 3400B (KSRC-R3-05)
+for bad_ispec in "<r 1201>" "<r 65535>"; do
+	rc=0
+	ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 s4=40 "i1=${bad_ispec}" >/dev/null 2>&1 || rc=$?
+	[ "$rc" -eq 22 ] || fail_k K06 "expanded I1 '${bad_ispec}' > 1200B did not return EINVAL (got $rc)"
+done
+ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 "i1=<r 1200>" || fail_k K06 "valid boundary I1 '<r 1200>' was rejected"
+ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 "i1="
+
+rc=0
+ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 s4=40 "i1=${TAG_1120}" "i2=${TAG_1120}" "i3=${TAG_1120}" "i4=${TAG_1120}" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 22 ] || fail_k K06 "summed I1..I4 > 3400B NLA budget did not return EINVAL (got $rc)"
+
+rc=0
+ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 s4=40 reject_after_time=15-20 keepalive_timeout=10-10 rekey_timeout=5-5 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 22 ] || fail_k K06 "reject_after_time <= keepalive_timeout + rekey_timeout did not return EINVAL (got $rc)"
+ip netns exec ns_srv "$AWG_NL_HELPER" get awg0 | grep -Fqx 's4=24' || fail_k K06 "partial mutation occurred on KSRC-R3-02/05 failure"
+
 assert_zero_dmesg_warns K06
-ok_k K06 "all malformed & KSRC-07 upper bounds rejected with -EINVAL and zero partial mutation"
+ok_k K06 "all malformed, KSRC-07, KSRC-R3-02 (expanded I<=1200B & timers), and KSRC-R3-05 (sum I<=3400B) bounds verified"
 
 # ==============================================================================
 # K08: tc (18 Mbit HTB + ifb mirred) + nftables NAT with S4=24 & CPA=0-16 (G-5)

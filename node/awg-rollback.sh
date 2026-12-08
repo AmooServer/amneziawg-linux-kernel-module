@@ -203,22 +203,50 @@ EOF
 # Match worker PIDs by _PG_CORE_BACKEND=<type> without ever printing environ contents.
 find_backend_pids() {
 	local backend="$1"
-	local pid env_file
+	local pid env_file env_lines
 	for pid in $(discover_candidate_pids); do
 		[ "$pid" = "$$" ] && continue
 		env_file="${AWG_PROC_DIR}/${pid}/environ"
 		[ -r "$env_file" ] || continue
-		if LC_ALL=C tr '\0' '\n' < "$env_file" 2>/dev/null | grep -Fix "_PG_CORE_BACKEND=${backend}" >/dev/null; then
+		env_lines=$(LC_ALL=C tr '\0' '\n' < "$env_file" 2>/dev/null || true)
+		if grep -Fix "_PG_CORE_BACKEND=${backend}" <<< "$env_lines" >/dev/null; then
 			printf '%s\n' "$pid"
 		fi
 	done | sort -nu | paste -sd ',' -
 }
 
-# Return comma-separated "pid:starttime" signature for HOST-12 worker stability tracking.
-find_backend_signatures() {
-	local backend="$1"
+is_awg_worker_pid() {
+	local pid="$1"
+	local env_file="${AWG_PROC_DIR}/${pid}/environ"
+	[ -r "$env_file" ] || return 1
+	local env_lines
+	env_lines=$(LC_ALL=C tr '\0' '\n' < "$env_file" 2>/dev/null || true)
+	grep -Fix "_PG_CORE_BACKEND=amneziawg" <<< "$env_lines" >/dev/null
+}
+
+# Match all non-AmneziaWG core worker PIDs (_PG_CORE_WORKER=1 without _PG_CORE_BACKEND=amneziawg,
+# or legacy/mock _PG_CORE_BACKEND=gamerkhaan|gkos|wireguard|xray) for HOST-R3-03 / SHR-R3-07.
+find_non_awg_worker_pids() {
+	local pid env_file env_lines
+	for pid in $(discover_candidate_pids); do
+		[ "$pid" = "$$" ] && continue
+		env_file="${AWG_PROC_DIR}/${pid}/environ"
+		[ -r "$env_file" ] || continue
+		env_lines=$(LC_ALL=C tr '\0' '\n' < "$env_file" 2>/dev/null || true)
+		if grep -Fix "_PG_CORE_BACKEND=amneziawg" <<< "$env_lines" >/dev/null; then
+			continue
+		fi
+		if grep -Fix "_PG_CORE_WORKER=1" <<< "$env_lines" >/dev/null || \
+		   grep -Ei '^_PG_CORE_BACKEND=(gamerkhaan|gkos|wireguard|xray)$' <<< "$env_lines" >/dev/null; then
+			printf '%s\n' "$pid"
+		fi
+	done | sort -nu | paste -sd ',' -
+}
+
+# Return comma-separated "pid:starttime" signature for non-AWG worker stability tracking.
+find_non_awg_worker_signatures() {
 	local pids pid st out=""
-	pids=$(find_backend_pids "$backend")
+	pids=$(find_non_awg_worker_pids)
 	[ -n "$pids" ] || return 0
 	local old_ifs="$IFS"
 	IFS=','
@@ -241,39 +269,47 @@ check_tun_with_gk_alias() {
 		detail=$("$AWG_NSENTER" --net="$ns_ref" "$AWG_IP" -d link show dev "$ifname" 2>/dev/null || true)
 	fi
 	[ -n "$detail" ] || return 1
-	printf '%s\n' "$detail" | grep -Eq '(^|[[:space:]])tun([[:space:]]|$)' || return 1
-	printf '%s\n' "$detail" | grep -Fq 'alias gk:' || return 1
+	grep -Eq '(^|[[:space:]])tun([[:space:]]|$)' <<< "$detail" || return 1
+	grep -Fq 'alias gk:' <<< "$detail" || return 1
 	return 0
 }
 
 GKOS_BEFORE=$(count_links_all_netns gkos)
-GKOS_PID_BEFORE=$(find_backend_pids gamerkhaan)
-GKOS_SIG_BEFORE=$(find_backend_signatures gamerkhaan)
+NON_AWG_PID_BEFORE=$(find_non_awg_worker_pids)
+NON_AWG_SIG_BEFORE=$(find_non_awg_worker_signatures)
 
 FORMER_LINKS=$(list_links_all_netns amneziawg)
 
 # 1. Always persist /var/lib/amneziawg/disabled and set /sys/module/amneziawg/parameters/enabled = N
 "$AWG_NODE_BIN" disable
 
-# BUG-07: Idempotent no-op when module is already unloaded OR 0 amneziawg links exist across all netns!
+# BUG-07 / HOST-R3-08: Idempotent no-op when module is already unloaded OR 0 amneziawg links exist across all netns!
 if [ ! -d "$AWG_SYS_MODULE_DIR" ] || [ -z "$FORMER_LINKS" ]; then
 	if [ -d "$AWG_SYS_MODULE_DIR" ] && [ "$(read_refcnt)" -eq 0 ]; then
-		"$AWG_NODE_BIN" stop
+		"$AWG_NODE_BIN" stop >/dev/null 2>&1 || true
+	fi
+	if [ ! -d "$AWG_SYS_MODULE_DIR" ]; then
+		KO_NOOP_STATE="unloaded"
+	else
+		KO_NOOP_STATE="loaded_disabled"
 	fi
 	GKOS_AFTER=$(count_links_all_netns gkos)
-	GKOS_PID_AFTER=$(find_backend_pids gamerkhaan)
-	printf 'ROLLBACK_OK userspace=active amneziawg_ko=unloaded noop=true gkos_links=%s gkos_pid=%s\n' \
-		"$GKOS_AFTER" "${GKOS_PID_AFTER:-none}"
+	NON_AWG_PID_AFTER=$(find_non_awg_worker_pids)
+	printf 'ROLLBACK_OK userspace=active amneziawg_ko=%s noop=true gkos_links=%s gkos_pid=%s\n' \
+		"$KO_NOOP_STATE" "$GKOS_AFTER" "${NON_AWG_PID_AFTER:-none}"
 	exit 0
 fi
 
-# 2. Send SIGTERM ONLY to isolated AmneziaWG worker process(es) inside the node container PID tree
+# 2. Send SIGTERM ONLY to isolated AmneziaWG worker process(es) inside the node container PID tree,
+#    re-verifying _PG_CORE_BACKEND=amneziawg immediately before kill -TERM (HOST-R3-03).
 AWG_PIDS=$(find_backend_pids amneziawg)
 if [ -n "$AWG_PIDS" ]; then
 	OLD_IFS="$IFS"
 	IFS=','
 	for pid in $AWG_PIDS; do
-		[ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+		if [ -n "$pid" ] && is_awg_worker_pid "$pid"; then
+			kill -TERM "$pid" 2>/dev/null || true
+		fi
 	done
 	IFS="$OLD_IFS"
 fi
@@ -305,15 +341,15 @@ if [ -d "$AWG_SYS_MODULE_DIR" ]; then
 	exit 4
 fi
 
-# 5. Assert zero gkos worker disruption (HOST-12: PID + starttime; link-count delta is a warning only)
+# 5. Assert zero non-AWG (gkos/WireGuard/Xray) worker disruption (HOST-12 / HOST-R3-03: PID + starttime)
 GKOS_AFTER=$(count_links_all_netns gkos)
-GKOS_PID_AFTER=$(find_backend_pids gamerkhaan)
-GKOS_SIG_AFTER=$(find_backend_signatures gamerkhaan)
+NON_AWG_PID_AFTER=$(find_non_awg_worker_pids)
+NON_AWG_SIG_AFTER=$(find_non_awg_worker_signatures)
 if [ "$GKOS_BEFORE" -ne "$GKOS_AFTER" ]; then
 	echo "WARN: gkos link count changed concurrently during rollback (${GKOS_BEFORE} -> ${GKOS_AFTER}); verifying worker PID+starttime" >&2
 fi
-if [ -n "$GKOS_SIG_BEFORE" ] && [ "$GKOS_SIG_BEFORE" != "$GKOS_SIG_AFTER" ]; then
-	echo "FATAL: gkos worker process changed (${GKOS_SIG_BEFORE} -> ${GKOS_SIG_AFTER:-none}). Next step: check 'gkos-node status' and node container logs immediately." >&2
+if [ -n "$NON_AWG_SIG_BEFORE" ] && [ "$NON_AWG_SIG_BEFORE" != "$NON_AWG_SIG_AFTER" ]; then
+	echo "FATAL: non-AWG worker process changed (${NON_AWG_SIG_BEFORE} -> ${NON_AWG_SIG_AFTER:-none}). Next step: check 'gkos-node status' and node container logs immediately." >&2
 	exit 6
 fi
 
@@ -344,4 +380,4 @@ if [ -n "$missing_tuns" ]; then
 fi
 
 printf 'ROLLBACK_OK userspace=active amneziawg_ko=unloaded gkos_links=%s gkos_pid=%s\n' \
-	"$GKOS_AFTER" "${GKOS_PID_AFTER:-none}"
+	"$GKOS_AFTER" "${NON_AWG_PID_AFTER:-none}"

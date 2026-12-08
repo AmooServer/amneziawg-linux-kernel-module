@@ -54,7 +54,10 @@ log_msg() {
 	local level="$1"
 	shift
 	local msg="$*"
-	if command -v logger >/dev/null 2>&1; then
+	if [ "${AWG_ALLOW_NONROOT_TEST:-0}" != "1" ] && \
+	   [ "${AWG_MOCK_UNIT_ONLY:-0}" != "1" ] && \
+	   [ "${AWG_NO_SYSLOG:-0}" != "1" ] && \
+	   command -v logger >/dev/null 2>&1; then
 		logger -t awg-node -p "daemon.${level}" -- "$msg" 2>/dev/null || true
 	fi
 	printf 'awg-node [%s]: %s\n' "$level" "$msg" >&2
@@ -320,6 +323,22 @@ check_loaded_identity_matches() {
 	if [ -n "$ko_bid" ] && [ -n "$loaded_bid" ] && [ "$ko_bid" != "$loaded_bid" ]; then
 		return 1
 	fi
+
+	# HOST-R3-02: Also compare armed sha256 for current boot against $ko sha256 (catches rebuilds without readelf).
+	if [ -f "$AWG_STATE_DIR/armed" ]; then
+		local cur_boot armed_boot armed_sha ko_sha
+		cur_boot=$(read_boot_id)
+		armed_boot=$(sed -n 's/^boot_id=//p' "$AWG_STATE_DIR/armed" | head -1 | tr -d '[:space:]')
+		if [ "$armed_boot" = "$cur_boot" ]; then
+			armed_sha=$(sed -n 's/^sha256=//p' "$AWG_STATE_DIR/armed" | head -1 | tr -d '[:space:]')
+			if [ -n "$armed_sha" ]; then
+				ko_sha=$(sha256sum "$ko" 2>/dev/null | awk '{print $1}' || true)
+				if [ -z "$ko_sha" ] || [ "$armed_sha" != "$ko_sha" ]; then
+					return 1
+				fi
+			fi
+		fi
+	fi
 	return 0
 }
 
@@ -333,20 +352,42 @@ read_kernel_log_for_attribution() {
 	fi
 }
 
-# Best-effort oops attribution between [amneziawg] and [gkos] (BUG-13).
+# Best-effort oops attribution between [amneziawg] and [gkos] (BUG-13 / HOST-R3-04).
 attribute_oops_culprit() {
-	local klog filtered rip_awg=0 rip_gkos=0 tr_awg=0 tr_gkos=0
+	local klog block filtered rip_lines rip_awg=0 rip_gkos=0 tr_awg=0 tr_gkos=0
 	klog=$(read_kernel_log_for_attribution)
 	if [ -z "$klog" ]; then
 		printf 'unknown\n'
 		return 0
 	fi
-	# Exclude 'Modules linked in:' lines which list all loaded modules regardless of fault site.
-	filtered=$(printf '%s\n' "$klog" | grep -Ev 'Modules linked in:' || true)
-	if printf '%s\n' "$filtered" | grep -E 'RIP:' | grep -Fq '[amneziawg]'; then
+	# Slice to the LAST fault block (Oops:/BUG:/general protection fault/KASAN: .. ---[ end trace or EOF) if present.
+	block=$(awk '
+		/(Oops:|BUG:|general protection fault|KASAN:)/ {
+			buf = $0 "\n"
+			in_fault = 1
+			ended = 0
+			next
+		}
+		in_fault && !ended {
+			buf = buf $0 "\n"
+			if ($0 ~ /---\[ end trace/) {
+				ended = 1
+			}
+		}
+		END {
+			if (in_fault) printf "%s", buf
+		}
+	' <<< "$klog")
+	if [ -z "$block" ]; then
+		block="$klog"
+	fi
+	# Exclude 'Modules linked in:' lines and use here-strings to avoid SIGPIPE on >64KB logs under pipefail.
+	filtered=$(grep -Ev 'Modules linked in:' <<< "$block" || true)
+	rip_lines=$(grep -E 'RIP:' <<< "$filtered" || true)
+	if grep -Fq '[amneziawg]' <<< "$rip_lines"; then
 		rip_awg=1
 	fi
-	if printf '%s\n' "$filtered" | grep -E 'RIP:' | grep -Fq '[gkos]'; then
+	if grep -Fq '[gkos]' <<< "$rip_lines"; then
 		rip_gkos=1
 	fi
 	if [ "$rip_awg" -eq 1 ] && [ "$rip_gkos" -eq 0 ]; then
@@ -357,10 +398,10 @@ attribute_oops_culprit() {
 		printf 'gkos\n'
 		return 0
 	fi
-	if printf '%s\n' "$filtered" | grep -Fq '[amneziawg]'; then
+	if grep -Fq '[amneziawg]' <<< "$filtered"; then
 		tr_awg=1
 	fi
-	if printf '%s\n' "$filtered" | grep -Fq '[gkos]'; then
+	if grep -Fq '[gkos]' <<< "$filtered"; then
 		tr_gkos=1
 	fi
 	if [ "$tr_awg" -eq 1 ] && [ "$tr_gkos" -eq 0 ]; then
@@ -740,9 +781,10 @@ copy_and_validate_ko() {
 
 verify_loaded_and_armed_or_fail() {
 	local caller="$1"
-	local cur_boot armed_boot last_ev
+	local cur_boot armed_boot last_ev staged_ko
 	cur_boot=$(read_boot_id)
 	last_ev=$(read_last_event)
+	staged_ko="${AWG_OPT_DIR}/modules/${AWG_UNAME_R}/amneziawg.ko"
 
 	if [ "${AWG_SKIP_SYSTEMCTL:-0}" != "1" ]; then
 		if ! "$AWG_SYSTEMCTL" is-active --quiet awg-guard.service; then
@@ -761,6 +803,10 @@ verify_loaded_and_armed_or_fail() {
 	armed_boot=$(sed -n 's/^boot_id=//p' "$AWG_STATE_DIR/armed" | head -1 | tr -d '[:space:]')
 	if [ "$armed_boot" != "$cur_boot" ]; then
 		echo "awg-node ${caller}: armed boot_id '${armed_boot}' != current boot_id '${cur_boot}' (last_event=${last_ev})" >&2
+		exit 1
+	fi
+	if [ ! -f "$staged_ko" ] || ! check_loaded_identity_matches "$staged_ko"; then
+		echo "awg-node ${caller}: loaded module identity does not match staged ${staged_ko} (last_event=${last_ev})" >&2
 		exit 1
 	fi
 }
@@ -1141,11 +1187,47 @@ cmd_guard_stop_unlocked() {
 	return 0
 }
 
-cmd_guard_watch_unlocked() {
+cmd_guard_watch() {
+	acquire_lock
 	if is_taint_die; then
 		disable_module_param
 		if [ ! -f "$AWG_STATE_DIR/tripped" ]; then
 			trip_from_armed "kernel_taint_die_runtime" "$(read_boot_id)"
+		fi
+		release_lock
+		return 0
+	fi
+
+	# HOST-R3-01: If manual 'systemctl stop awg-guard.service' was refused while active links existed,
+	# systemd marked awg-guard.service inactive while armed remained on disk. Re-attach the unit
+	# (never holding fd 9 across systemctl!) so clean shutdown runs ExecStop instead of false-tripping.
+	local can_reattach=0 cur_boot=""
+	if [ ! -f "$AWG_STATE_DIR/tripped" ] && \
+	   [ ! -f "$AWG_STATE_DIR/disabled" ] && \
+	   [ -f "$AWG_STATE_DIR/armed" ] && \
+	   is_module_loaded; then
+		local armed_boot krel ko
+		cur_boot=$(read_boot_id)
+		armed_boot=$(sed -n 's/^boot_id=//p' "$AWG_STATE_DIR/armed" | head -1 | tr -d '[:space:]')
+		krel="$AWG_UNAME_R"
+		ko="${AWG_OPT_DIR}/modules/${krel}/amneziawg.ko"
+		if [ "$armed_boot" = "$cur_boot" ] && [ -f "$ko" ] && check_loaded_identity_matches "$ko"; then
+			can_reattach=1
+		fi
+	fi
+	release_lock
+
+	if [ "$can_reattach" -eq 1 ] && [ "${AWG_SKIP_SYSTEMCTL:-0}" != "1" ] && command -v "$AWG_SYSTEMCTL" >/dev/null 2>&1; then
+		if ! "$AWG_SYSTEMCTL" is-active --quiet awg-guard.service 2>/dev/null; then
+			local sys_state
+			sys_state=$("$AWG_SYSTEMCTL" is-system-running 2>/dev/null || true)
+			if [ "$sys_state" != "stopping" ]; then
+				acquire_lock
+				record_event "guard_watch_reattached boot_id=${cur_boot}"
+				release_lock
+				log_msg notice "re-attaching inactive awg-guard.service for active armed module"
+				"$AWG_SYSTEMCTL" --no-block start awg-guard.service >/dev/null 2>&1 || true
+			fi
 		fi
 	fi
 	return 0
@@ -1464,7 +1546,7 @@ main() {
 			;;
 		guard-watch)
 			require_root
-			with_lock cmd_guard_watch_unlocked "$@"
+			cmd_guard_watch "$@"
 			;;
 		disable)
 			require_root
