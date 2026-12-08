@@ -981,8 +981,9 @@ pass_case 27 "guard_sha256_identity_without_readelf"
 [ -d "$MROOT/sys-awg" ] || fail_case 28 "precondition: module not loaded after case 27"
 printf 'unreadable netns stand-in\n' > "$MROOT/fake-netns/blocked28"
 rc=0
-run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_NSENTER=/bin/false AWG_IP=/bin/true AWG_RMMOD="$MOCK_RMMOD_OK" "$AWG_NODE" stop >/dev/null 2>&1 || rc=$?
+err28=$(run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_NSENTER=/bin/false AWG_IP=/bin/true AWG_RMMOD="$MOCK_RMMOD_OK" "$AWG_NODE" stop 2>&1 >/dev/null) || rc=$?
 [ "$rc" -eq 2 ] || fail_case 28 "stop did not refuse (exit 2) with an unreadable netns (got $rc)"
+printf '%s\n' "$err28" | grep -Fq "fake-netns/blocked28" || fail_case 28 "stop refusal did not name the unreadable namespace"
 [ -d "$MROOT/sys-awg" ] || fail_case 28 "stop unloaded the module although a netns could not be read"
 run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_MOCK_SYSTEM_STATE=running AWG_NSENTER=/bin/false AWG_IP=/bin/true AWG_RMMOD="$MOCK_RMMOD_OK" "$AWG_NODE" guard-stop >/dev/null 2>&1
 [ -d "$MROOT/sys-awg" ] || fail_case 28 "runtime guard-stop unloaded the module although a netns could not be read"
@@ -1096,8 +1097,9 @@ run_rb31 >/dev/null 2>&1 || rc=$?
 rb31_alive "$RB31_AWG_PID" || fail_case 31 "rollback signalled the AmneziaWG worker before refusing"
 printf 'unreadable netns stand-in\n' > "$RB31/netns/blocked31"
 rc=0
-run_rb31 AWG_ROLLBACK_SKIP_GKOS_CHECK=1 >/dev/null 2>&1 || rc=$?
+err31=$(run_rb31 AWG_ROLLBACK_SKIP_GKOS_CHECK=1 2>&1 >/dev/null) || rc=$?
 [ "$rc" -eq 8 ] || fail_case 31 "rollback did not stop (exit 8) with an unreadable netns (got $rc)"
+printf '%s\n' "$err31" | grep -Fq "netns/blocked31" || fail_case 31 "rollback stop did not name the unreadable namespace"
 [ ! -e "$RB31_MARK" ] || fail_case 31 "rollback ran 'awg-node disable' with an incomplete link scan"
 rm -f "$RB31/netns/blocked31"
 rc=0

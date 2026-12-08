@@ -41,6 +41,39 @@ EOF
 	return 0
 }
 
+# Print up to five namespace paths that cannot be read, for the operator message of a stopped
+# rollback (round 4, P3-1). Paths into the host namespace, read directly, and repeated paths to
+# one namespace are skipped.
+unreadable_netns_paths() {
+	local p id host_id="" listed=" " n=0
+	if [ -e "${AWG_PROC_DIR}/1/ns/net" ]; then
+		host_id=$(stat -L -c '%d:%i' "${AWG_PROC_DIR}/1/ns/net" 2>/dev/null || true)
+	fi
+	if ! command -v "$AWG_NSENTER" >/dev/null 2>&1; then
+		printf '%s\n' "nsenter not found"
+		return 0
+	fi
+	for p in "${AWG_RUN_NETNS_DIR}"/* "${AWG_PROC_DIR}"/[0-9]*/ns/net; do
+		[ -e "$p" ] || continue
+		id=$(stat -L -c '%d:%i' "$p" 2>/dev/null || true)
+		if [ -n "$host_id" ] && [ "$id" = "$host_id" ]; then
+			continue
+		fi
+		case "$listed" in
+			*" ${id} "*) continue ;;
+		esac
+		if ! "$AWG_NSENTER" --net="$p" "$AWG_IP" -o link show type amneziawg >/dev/null 2>&1 && [ -e "$p" ]; then
+			listed="${listed}${id} "
+			printf '%s\n' "$p"
+			n=$((n + 1))
+			if [ "$n" -ge 5 ]; then
+				break
+			fi
+		fi
+	done
+	return 0
+}
+
 # Enumerate "<ns_ref>\t<ifname>" across host netns, /run/netns/*, and /proc/[0-9]*/ns/net (BUG-11).
 # Returns 1 when the host read fails or a namespace that still exists could not be read
 # (HOST-R3-06): the list is then incomplete and must not be read as "no links".
@@ -303,7 +336,8 @@ FORMER_LINKS=$(list_links_all_netns amneziawg) || SCAN_OK=0
 # HOST-R3-06: an incomplete scan cannot tell "no links" from "links in a namespace that could not
 # be read"; while the module is loaded, stop before anything changes.
 if [ "$SCAN_OK" -ne 1 ] && [ -d "$AWG_SYS_MODULE_DIR" ]; then
-	echo "FATAL: a network namespace could not be read, so the amneziawg and gkos link lists are incomplete; nothing was changed. Next step: check that 'ip' and 'nsenter' work as root, then retry." >&2
+	UNREADABLE=$(unreadable_netns_paths | paste -sd ',' -)
+	echo "FATAL: a network namespace could not be read (${UNREADABLE:-path unknown}), so the amneziawg and gkos link lists are incomplete; nothing was changed. Next step: check that 'ip' and 'nsenter' work as root for that path, then retry." >&2
 	exit 8
 fi
 

@@ -255,6 +255,39 @@ awg_link_count_all_netns() {
 	return "$scan_rc"
 }
 
+# Print up to five namespace paths that cannot be read, for the operator message of a refused
+# unload (round 4, P3-1). Paths into the host namespace, read directly, and repeated paths to
+# one namespace are skipped.
+awg_unreadable_netns_paths() {
+	local p id host_id="" listed=" " n=0
+	if [ -e "${AWG_PROC_DIR}/1/ns/net" ]; then
+		host_id=$(stat -L -c '%d:%i' "${AWG_PROC_DIR}/1/ns/net" 2>/dev/null || true)
+	fi
+	if ! command -v "$AWG_NSENTER" >/dev/null 2>&1; then
+		printf '%s\n' "nsenter not found"
+		return 0
+	fi
+	for p in "${AWG_RUN_NETNS_DIR}"/* "${AWG_PROC_DIR}"/[0-9]*/ns/net; do
+		[ -e "$p" ] || continue
+		id=$(stat -L -c '%d:%i' "$p" 2>/dev/null || true)
+		if [ -n "$host_id" ] && [ "$id" = "$host_id" ]; then
+			continue
+		fi
+		case "$listed" in
+			*" ${id} "*) continue ;;
+		esac
+		if ! "$AWG_NSENTER" --net="$p" "$AWG_IP" -o link show type amneziawg >/dev/null 2>&1 && [ -e "$p" ]; then
+			listed="${listed}${id} "
+			printf '%s\n' "$p"
+			n=$((n + 1))
+			if [ "$n" -ge 5 ]; then
+				break
+			fi
+		fi
+	done
+	return 0
+}
+
 # True when <ifname> in <ns_ref> is still the amneziawg link with <ifindex> that the scan saw.
 awg_link_still_matches() {
 	local ns_ref="$1" ifname="$2" ifindex="$3" out
@@ -1311,7 +1344,9 @@ assert_unused_for_unload() {
 	links=$(awg_link_count_all_netns) || scan_ok=0
 	# HOST-R3-06: while the module is loaded, a namespace that could not be read may hold links.
 	if [ "$scan_ok" -ne 1 ] && is_module_loaded; then
-		echo "awg-node ${caller}: refusing unload: a network namespace could not be read, so amneziawg interfaces may exist (${links} found)" >&2
+		local unreadable
+		unreadable=$(awg_unreadable_netns_paths | paste -sd ',' -)
+		echo "awg-node ${caller}: refusing unload: a network namespace could not be read (${unreadable:-path unknown}), so amneziawg interfaces may exist (${links} found)" >&2
 		exit 2
 	fi
 	if [ "$links" -gt 0 ]; then
@@ -1352,6 +1387,11 @@ cmd_stop() {
 	fi
 
 	if is_module_loaded; then
+		# Rescan just before rmmod, as guard-stop does: rmmod destroys every amneziawg link in
+		# every namespace, including one created after the first check (round 4, P3-4).
+		if [ "$force" -eq 0 ]; then
+			assert_unused_for_unload "stop"
+		fi
 		"$AWG_RMMOD" amneziawg
 	fi
 	rm -f "$AWG_STATE_DIR/armed"

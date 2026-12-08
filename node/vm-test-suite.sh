@@ -1042,10 +1042,14 @@ ip -n ns_k15s link set awg_k15 up
 # Flip bogus_endpoints and rewrite both prefixes in a loop while 50 dumps read them. Each dump
 # must parse one consistent copy: before the fix a dump could read a half-written prefix, or use a
 # prefix it never parsed when the switch flipped between its two reads.
+K15_ROUNDS="${SUITE_TMP}/k15.rounds"
 (
 	i=0
+	n=0
 	while :; do
 		i=$(( (i + 1) % 250 ))
+		n=$(( n + 1 ))
+		printf '%d\n' "$n" > "$K15_ROUNDS"
 		printf '%d\n' $(( i % 2 )) > "$K15_P/bogus_endpoints"
 		printf '10.%d.0.0/16\n' "$i" > "$K15_P/bogus_endpoints_prefix"
 		printf 'fd%02x::/16\n' "$i" > "$K15_P/bogus_endpoints_prefix6"
@@ -1058,8 +1062,13 @@ for _ in $(seq 1 50); do
 		fail_k K15 "dump failed while the bogus_endpoints parameters were rewritten"
 	fi
 done
+# The writer stops at its first failed write (set -e): it must still run after the 50 dumps
+# and must have written many rounds, or the dumps raced nothing (round 4, P3-5).
+kill -0 "$BG_K15" 2>/dev/null || fail_k K15 "the parameter writer stopped before the 50 dumps ended"
 kill "$BG_K15" 2>/dev/null || true
 wait "$BG_K15" 2>/dev/null || true
+K15_N=$(cat "$K15_ROUNDS" 2>/dev/null || echo 0)
+[ "${K15_N:-0}" -ge 50 ] || fail_k K15 "the parameter writer finished only ${K15_N:-0} rounds during the 50 dumps"
 printf '0\n' > "$K15_P/bogus_endpoints"
 printf '127.0.0.0/8\n' > "$K15_P/bogus_endpoints_prefix"
 printf 'ff80::/16\n' > "$K15_P/bogus_endpoints_prefix6"
@@ -1085,7 +1094,7 @@ sleep 12
 ip netns del ns_k15c
 ip netns del ns_k15s
 assert_zero_dmesg_warns K15
-ok_k K15 "bogus_endpoints writes during 50 dumps and a 24-key unknown-peer handshake flood passed with no ratelimit warning ($(lockdep_note))"
+ok_k K15 "bogus_endpoints writes (${K15_N} rounds) during 50 dumps and a 24-key unknown-peer handshake flood passed with no ratelimit warning ($(lockdep_note))"
 
 fi
 if [ "$AWG_VM_STAGE" = "2" ]; then
