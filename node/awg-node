@@ -164,79 +164,123 @@ module_refcnt() {
 	fi
 }
 
-# Enumerate "<ns_ref>\t<ifname>" across host netns, /run/netns/*, and /proc/[0-9]*/ns/net (BUG-11).
-awg_links_all_netns() {
-	local seen=" "
-	local ns_path ns_id out line ifname
-
-	ns_id=""
-	if [ -e "${AWG_PROC_DIR}/1/ns/net" ]; then
-		ns_id=$(stat -L -c '%d:%i' "${AWG_PROC_DIR}/1/ns/net" 2>/dev/null || true)
-	elif [ -e "${AWG_PROC_DIR}/self/ns/net" ]; then
-		ns_id=$(stat -L -c '%d:%i' "${AWG_PROC_DIR}/self/ns/net" 2>/dev/null || true)
-	fi
-	[ -n "$ns_id" ] && seen=" ${ns_id} "
-
-	out=$("$AWG_IP" -o link show type amneziawg 2>/dev/null || true)
-	if [ -n "$out" ]; then
-		while IFS= read -r line; do
-			ifname=$(printf '%s\n' "$line" | awk -F': ' '{sub(/@.*/, "", $2); print $2}')
-			[ -n "$ifname" ] && printf 'host\t%s\n' "$ifname"
-		done <<EOF
+# Print "<ns_ref>\t<ifname>\t<ifindex>" for each `ip -o link show` line in $2.
+awg_print_link_lines() {
+	local ns_ref="$1" out="$2" line ifname ifindex
+	[ -n "$out" ] || return 0
+	while IFS= read -r line; do
+		ifindex="${line%%:*}"
+		case "$ifindex" in
+			''|*[!0-9]*) ifindex="" ;;
+		esac
+		ifname=$(printf '%s\n' "$line" | awk -F': ' '{sub(/@.*/, "", $2); print $2}')
+		[ -n "$ifname" ] && printf '%s\t%s\t%s\n' "$ns_ref" "$ifname" "$ifindex"
+	done <<EOF
 $out
 EOF
-	fi
-
-	if command -v "$AWG_NSENTER" >/dev/null 2>&1; then
-		local batch=() stat_lines="" p
-		for p in "${AWG_RUN_NETNS_DIR}"/* "${AWG_PROC_DIR}"/[0-9]*/ns/net; do
-			[ -e "$p" ] || continue
-			batch+=("$p")
-			if [ "${#batch[@]}" -ge 200 ]; then
-				stat_lines="${stat_lines}$(stat -L -c $'%d:%i\t%n' "${batch[@]}" 2>/dev/null || true)"$'\n'
-				batch=()
-			fi
-		done
-		if [ "${#batch[@]}" -gt 0 ]; then
-			stat_lines="${stat_lines}$(stat -L -c $'%d:%i\t%n' "${batch[@]}" 2>/dev/null || true)"$'\n'
-		fi
-		while IFS=$'\t' read -r ns_id ns_path; do
-			[ -n "$ns_id" ] && [ -n "$ns_path" ] || continue
-			case "$seen" in
-				*" ${ns_id} "*) continue ;;
-			esac
-			seen="${seen}${ns_id} "
-			out=$("$AWG_NSENTER" --net="$ns_path" "$AWG_IP" -o link show type amneziawg 2>/dev/null || true)
-			if [ -n "$out" ]; then
-				while IFS= read -r line; do
-					ifname=$(printf '%s\n' "$line" | awk -F': ' '{sub(/@.*/, "", $2); print $2}')
-					[ -n "$ifname" ] && printf '%s\t%s\n' "$ns_path" "$ifname"
-				done <<EOF
-$out
-EOF
-			fi
-		done <<EOF
-$stat_lines
-EOF
-	fi
+	return 0
 }
 
+# Enumerate "<ns_ref>\t<ifname>\t<ifindex>" for every amneziawg link across the host netns,
+# /run/netns/* and /proc/[0-9]*/ns/net (BUG-11). Returns 1 when the host read fails or a
+# namespace that still exists could not be read (HOST-R3-06). rmmod destroys every amneziawg
+# link in every namespace, so callers must read an incomplete list as "links may exist".
+awg_links_all_netns() {
+	local seen=" " failed=" " scan_rc=0 have_nsenter=0 host_id=""
+	local ns_path ns_id out
+
+	if [ -e "${AWG_PROC_DIR}/1/ns/net" ]; then
+		host_id=$(stat -L -c '%d:%i' "${AWG_PROC_DIR}/1/ns/net" 2>/dev/null || true)
+	elif [ -e "${AWG_PROC_DIR}/self/ns/net" ]; then
+		host_id=$(stat -L -c '%d:%i' "${AWG_PROC_DIR}/self/ns/net" 2>/dev/null || true)
+	fi
+	[ -n "$host_id" ] && seen=" ${host_id} "
+
+	if out=$("$AWG_IP" -o link show type amneziawg 2>/dev/null); then
+		awg_print_link_lines host "$out"
+	else
+		scan_rc=1
+	fi
+
+	command -v "$AWG_NSENTER" >/dev/null 2>&1 && have_nsenter=1
+	local batch=() stat_lines="" p
+	for p in "${AWG_RUN_NETNS_DIR}"/* "${AWG_PROC_DIR}"/[0-9]*/ns/net; do
+		[ -e "$p" ] || continue
+		batch+=("$p")
+		if [ "${#batch[@]}" -ge 200 ]; then
+			stat_lines="${stat_lines}$(stat -L -c $'%d:%i\t%n' "${batch[@]}" 2>/dev/null || true)"$'\n'
+			batch=()
+		fi
+	done
+	if [ "${#batch[@]}" -gt 0 ]; then
+		stat_lines="${stat_lines}$(stat -L -c $'%d:%i\t%n' "${batch[@]}" 2>/dev/null || true)"$'\n'
+	fi
+	while IFS=$'\t' read -r ns_id ns_path; do
+		[ -n "$ns_id" ] && [ -n "$ns_path" ] || continue
+		case "$seen" in
+			*" ${ns_id} "*) continue ;;
+		esac
+		# A namespace counts as read only after a read that worked. A failed path is retried
+		# through the next path to the same namespace; a path that vanished with its process
+		# is not a failure.
+		if [ "$have_nsenter" -eq 1 ] && \
+		   out=$("$AWG_NSENTER" --net="$ns_path" "$AWG_IP" -o link show type amneziawg 2>/dev/null); then
+			seen="${seen}${ns_id} "
+			awg_print_link_lines "$ns_path" "$out"
+		elif [ -e "$ns_path" ]; then
+			failed="${failed}${ns_id} "
+		fi
+	done <<EOF
+$stat_lines
+EOF
+	for ns_id in $failed; do
+		case "$seen" in
+			*" ${ns_id} "*) ;;
+			*) scan_rc=1 ;;
+		esac
+	done
+	return "$scan_rc"
+}
+
+# Print the number of amneziawg links in every namespace. Returns 1 when the scan was
+# incomplete; the number printed is then a lower bound.
 awg_link_count_all_netns() {
-	local links
-	links=$(awg_links_all_netns)
+	local links scan_rc=0
+	links=$(awg_links_all_netns) || scan_rc=1
 	if [ -z "$links" ]; then
 		printf '0\n'
 	else
 		printf '%s\n' "$links" | wc -l | tr -d '[:space:]'
 	fi
+	return "$scan_rc"
 }
 
+# True when <ifname> in <ns_ref> is still the amneziawg link with <ifindex> that the scan saw.
+awg_link_still_matches() {
+	local ns_ref="$1" ifname="$2" ifindex="$3" out
+	local kind_re='\\[[:space:]]+amneziawg([[:space:]]|$)'
+	[ -n "$ifindex" ] || return 1
+	if [ "$ns_ref" = "host" ]; then
+		out=$("$AWG_IP" -o -d link show dev "$ifname" 2>/dev/null) || return 1
+	else
+		out=$("$AWG_NSENTER" --net="$ns_ref" "$AWG_IP" -o -d link show dev "$ifname" 2>/dev/null) || return 1
+	fi
+	[ "${out%%:*}" = "$ifindex" ] || return 1
+	[[ $out =~ $kind_re ]]
+}
+
+# Delete the listed links by name, each only while it is still the amneziawg link the scan saw
+# (same ifindex and kind): the name can be reused between the scan and the delete (HOST-R3-06).
 delete_awg_link_entries() {
 	local entries="$1"
-	local ns_ref ifname
+	local ns_ref ifname ifindex
 	[ -n "$entries" ] || return 0
-	while IFS=$'\t' read -r ns_ref ifname; do
+	while IFS=$'\t' read -r ns_ref ifname ifindex; do
 		[ -n "$ifname" ] || continue
+		if ! awg_link_still_matches "$ns_ref" "$ifname" "$ifindex"; then
+			log_msg warning "not deleting ${ifname} in ${ns_ref}: it is no longer the amneziawg link with index ${ifindex:-unknown}"
+			continue
+		fi
 		if [ "$ns_ref" = "host" ]; then
 			"$AWG_IP" link del dev "$ifname" >/dev/null 2>&1 || true
 		else
@@ -245,11 +289,14 @@ delete_awg_link_entries() {
 	done <<EOF
 $entries
 EOF
+	return 0
 }
 
 delete_all_awg_links_all_netns() {
 	local entries
-	entries=$(awg_links_all_netns)
+	if ! entries=$(awg_links_all_netns); then
+		log_msg warning "link scan incomplete: a network namespace could not be read; deleting the links that were found"
+	fi
 	delete_awg_link_entries "$entries"
 }
 
@@ -331,11 +378,11 @@ check_loaded_identity_matches() {
 		armed_boot=$(sed -n 's/^boot_id=//p' "$AWG_STATE_DIR/armed" | head -1 | tr -d '[:space:]')
 		if [ "$armed_boot" = "$cur_boot" ]; then
 			armed_sha=$(sed -n 's/^sha256=//p' "$AWG_STATE_DIR/armed" | head -1 | tr -d '[:space:]')
-			if [ -n "$armed_sha" ]; then
-				ko_sha=$(sha256sum "$ko" 2>/dev/null | awk '{print $1}' || true)
-				if [ -z "$ko_sha" ] || [ "$armed_sha" != "$ko_sha" ]; then
-					return 1
-				fi
+			# H6: an armed record for this boot without a sha256 cannot prove which binary is loaded.
+			[ -n "$armed_sha" ] || return 1
+			ko_sha=$(sha256sum "$ko" 2>/dev/null | awk '{print $1}' || true)
+			if [ -z "$ko_sha" ] || [ "$armed_sha" != "$ko_sha" ]; then
+				return 1
 			fi
 		fi
 	fi
@@ -858,9 +905,15 @@ cmd_install() {
 
 	if is_module_loaded; then
 		if ! check_loaded_identity_matches "${tmp_stage}/amneziawg.ko"; then
-			local link_cnt rc
-			link_cnt=$(awg_link_count_all_netns)
+			local link_cnt rc scan_ok=1
+			link_cnt=$(awg_link_count_all_netns) || scan_ok=0
 			rc=$(module_refcnt)
+			if [ "$scan_ok" -ne 1 ]; then
+				rm -rf "$tmp_stage"
+				release_lock
+				echo "awg-node install: refusing to replace loaded module: a network namespace could not be read, so amneziawg links may exist (${link_cnt} found)" >&2
+				exit 2
+			fi
 			if [ "$link_cnt" -gt 0 ] || [ "$rc" -gt 0 ]; then
 				rm -rf "$tmp_stage"
 				release_lock
@@ -1132,21 +1185,29 @@ cmd_guard_stop_unlocked() {
 	local sys_state="running"
 	if [ "${AWG_SKIP_SYSTEMCTL:-0}" != "1" ] && command -v "$AWG_SYSTEMCTL" >/dev/null 2>&1; then
 		sys_state=$("$AWG_SYSTEMCTL" is-system-running 2>/dev/null || true)
-	elif [ -n "${AWG_MOCK_SYSTEM_STATE:-}" ]; then
+	elif [ "${AWG_TEST_HOOKS:-0}" = "1" ] && [ -n "${AWG_MOCK_SYSTEM_STATE:-}" ]; then
+		# Test-only switch (HOST-R3-06): production runs never read AWG_MOCK_* on their own.
 		sys_state="$AWG_MOCK_SYSTEM_STATE"
 	fi
 
-	local link_entries link_cnt rc
-	link_entries=$(awg_links_all_netns)
+	# HOST-R3-06: outside shutdown, an incomplete scan counts as "links may exist" while the
+	# module is loaded.
+	local link_entries link_cnt rc scan_ok=1 unsafe=0
+	link_entries=$(awg_links_all_netns) || scan_ok=0
 	if [ -z "$link_entries" ]; then
 		link_cnt=0
 	else
 		link_cnt=$(printf '%s\n' "$link_entries" | wc -l | tr -d '[:space:]')
 	fi
 	rc=$(module_refcnt)
-	if [ "$sys_state" != "stopping" ] && { [ "$link_cnt" -gt 0 ] || [ "$rc" -gt 0 ]; }; then
-		log_msg warning "refusing destructive guard-stop while system state='${sys_state}' (links=${link_cnt} refcnt=${rc}); keeping armed"
-		record_event "guard_stop_refused state=${sys_state} links=${link_cnt} refcnt=${rc}"
+	if [ "$link_cnt" -gt 0 ] || [ "$rc" -gt 0 ]; then
+		unsafe=1
+	elif [ "$scan_ok" -ne 1 ] && is_module_loaded; then
+		unsafe=1
+	fi
+	if [ "$sys_state" != "stopping" ] && [ "$unsafe" -eq 1 ]; then
+		log_msg warning "refusing destructive guard-stop while system state='${sys_state}' (links=${link_cnt} scan_complete=${scan_ok} refcnt=${rc}); keeping armed"
+		record_event "guard_stop_refused state=${sys_state} links=${link_cnt} scan_complete=${scan_ok} refcnt=${rc}"
 		return 0
 	fi
 
@@ -1154,10 +1215,21 @@ cmd_guard_stop_unlocked() {
 		delete_awg_link_entries "$link_entries"
 	fi
 
-	# Retry rmmod up to 5 x 200ms in case container netns teardown is finishing asynchronously
+	# Retry rmmod up to 5 x 200ms in case container netns teardown is finishing asynchronously.
+	# Outside shutdown, rescan before every attempt: rmmod destroys every amneziawg link in every
+	# namespace, so a link created after the first scan stops the unload (HOST-R3-06).
 	if is_module_loaded; then
 		local attempt
 		for attempt in 1 2 3 4 5; do
+			if [ "$sys_state" != "stopping" ]; then
+				scan_ok=1
+				link_entries=$(awg_links_all_netns) || scan_ok=0
+				if [ "$scan_ok" -ne 1 ] || [ -n "$link_entries" ]; then
+					log_msg warning "refusing rmmod: an amneziawg link appeared or a namespace could not be read before attempt ${attempt}; keeping armed"
+					record_event "guard_stop_refused state=${sys_state} rescan_attempt=${attempt} scan_complete=${scan_ok}"
+					return 0
+				fi
+			fi
 			"$AWG_RMMOD" amneziawg >/dev/null 2>&1 || true
 			if ! is_module_loaded; then
 				break
@@ -1235,8 +1307,13 @@ cmd_guard_watch() {
 
 assert_unused_for_unload() {
 	local caller="$1"
-	local links rc
-	links=$(awg_link_count_all_netns)
+	local links rc scan_ok=1
+	links=$(awg_link_count_all_netns) || scan_ok=0
+	# HOST-R3-06: while the module is loaded, a namespace that could not be read may hold links.
+	if [ "$scan_ok" -ne 1 ] && is_module_loaded; then
+		echo "awg-node ${caller}: refusing unload: a network namespace could not be read, so amneziawg interfaces may exist (${links} found)" >&2
+		exit 2
+	fi
 	if [ "$links" -gt 0 ]; then
 		echo "awg-node ${caller}: refusing unload while ${links} amneziawg interface(s) exist across network namespaces" >&2
 		exit 2
@@ -1504,7 +1581,9 @@ cmd_status() {
 	printf 'distro_version=%s\n' "$os_ver"
 	printf 'staged_kernels=%s\n' "$staged_list"
 	printf 'missing_installed_kernels=%s\n' "$missing_list"
-	printf 'awg_link_count=%s\n' "$(awg_link_count_all_netns)"
+	local link_count
+	link_count=$(awg_link_count_all_netns) || link_count="unknown"
+	printf 'awg_link_count=%s\n' "$link_count"
 	printf 'gkos_loaded=%s\n' "$gkos_loaded"
 	printf 'gkos_link_count=%s\n' "$(gkos_link_count)"
 	printf 'last_event=%s\n' "$last_ev"

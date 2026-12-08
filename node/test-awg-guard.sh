@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0
-# K09 Automated 25-Case Host Crash-Guard, Provenance & Zero-gkos-Impact Rollback Suite
+# K09 Automated 31-Case Host Crash-Guard, Provenance & Zero-gkos-Impact Rollback Suite
 # Runs inside an isolated throwaway QEMU VM (/etc/amoopg-throwaway-vm), or in pure
 # zero-host-mutation mock mode when AWG_MOCK_UNIT_ONLY=1.
 # Never touches real /etc/modprobe.d, /lib/modules, gkos, or .env files.
@@ -70,6 +70,7 @@ cleanup() {
 	if [ -n "${MOCK_AWG_PID:-}" ]; then kill -9 "$MOCK_AWG_PID" >/dev/null 2>&1 || true; fi
 	if [ -n "${MOCK_GKOS_PID:-}" ]; then kill -9 "$MOCK_GKOS_PID" >/dev/null 2>&1 || true; fi
 	if [ -n "${MOCK_DECOY_PID:-}" ]; then kill -9 "$MOCK_DECOY_PID" >/dev/null 2>&1 || true; fi
+	if [ -n "${RB31_AWG_PID:-}" ]; then kill -9 "$RB31_AWG_PID" >/dev/null 2>&1 || true; fi
 	rm -rf "$TROOT"
 }
 trap cleanup EXIT
@@ -155,6 +156,7 @@ if [ "$MOCK_ONLY" != "1" ]; then
 	export AWG_LIB_MODULES_DIR="$TROOT/lib-modules"
 	export AWG_HOST_WG_KO="$HOST_WG"
 	export AWG_SKIP_SYSTEMCTL=1
+	export AWG_TEST_HOOKS=1
 	export AWG_UNAME_R="$KREL"
 
 	make_replaced_ko() {
@@ -328,7 +330,7 @@ PY
 fi
 
 # ==============================================================================
-# Pure Isolated Unit / Mock Cases (Cases 14–25; zero real kernel/host mutations!)
+# Pure Isolated Unit / Mock Cases (Cases 14–31; zero real kernel/host mutations!)
 # ==============================================================================
 MROOT="$TROOT/mock"
 mkdir -p "$MROOT"/{bin,opt,state,modprobe.d,systemd,quarantine,boot,lib-modules,fake-proc,fake-netns}
@@ -400,6 +402,7 @@ chmod 0755 "$MOCK_READELF"
 
 run_mock_awg_node() {
 	AWG_ALLOW_NONROOT_TEST=1 \
+	AWG_TEST_HOOKS=1 \
 	AWG_OPT_DIR="$MROOT/opt" \
 	AWG_STATE_DIR="$MROOT/state" \
 	AWG_MODPROBE_CONF="$MROOT/modprobe.d/amneziawg.conf" \
@@ -640,6 +643,9 @@ cat > "$MOCK_IP_1LINK" <<'EOF_IP1'
 #!/usr/bin/env bash
 if [ "$*" = "-o link show type amneziawg" ]; then
 	echo "7: awg_live0: <POINTOPOINT,UP>"
+fi
+if [ "$*" = "-o -d link show dev awg_live0" ]; then
+	printf '7: awg_live0: <POINTOPOINT,UP> mtu 1420 \\    link/none \\    amneziawg addrgenmode none\n'
 fi
 if [ "${1:-}" = "link" ] && [ "${2:-}" = "del" ]; then
 	echo "DELETED" >> "${MOCK_DEL_LOG:-/dev/null}"
@@ -968,6 +974,139 @@ run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_READELF=/nonexistent/readelf AWG_
 grep -Fx 'RMMOD' "$RM27_LOG" >/dev/null || fail_case 27 "install did not rmmod idle module with mismatched sha256 when readelf absent"
 run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_READELF=/nonexistent/readelf AWG_IP=/bin/true "$AWG_NODE" status | grep -Fx 'build_match=yes' >/dev/null || fail_case 27 "status build_match != yes after install of FAKE_KO_V2"
 pass_case 27 "guard_sha256_identity_without_readelf"
+
+# Case 28: link_scan_fails_closed_on_unreadable_netns (HOST-R3-06)
+# A namespace that cannot be read may hold amneziawg links: stop and runtime guard-stop refuse
+# while the module is loaded, and status prints awg_link_count=unknown.
+[ -d "$MROOT/sys-awg" ] || fail_case 28 "precondition: module not loaded after case 27"
+printf 'unreadable netns stand-in\n' > "$MROOT/fake-netns/blocked28"
+rc=0
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_NSENTER=/bin/false AWG_IP=/bin/true AWG_RMMOD="$MOCK_RMMOD_OK" "$AWG_NODE" stop >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail_case 28 "stop did not refuse (exit 2) with an unreadable netns (got $rc)"
+[ -d "$MROOT/sys-awg" ] || fail_case 28 "stop unloaded the module although a netns could not be read"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_MOCK_SYSTEM_STATE=running AWG_NSENTER=/bin/false AWG_IP=/bin/true AWG_RMMOD="$MOCK_RMMOD_OK" "$AWG_NODE" guard-stop >/dev/null 2>&1
+[ -d "$MROOT/sys-awg" ] || fail_case 28 "runtime guard-stop unloaded the module although a netns could not be read"
+[ -f "$MROOT/state/armed" ] || fail_case 28 "runtime guard-stop disarmed although a netns could not be read"
+grep -Fq 'scan_complete=0' "$MROOT/state/last_event" || fail_case 28 "guard_stop_refused event lacks scan_complete=0"
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_NSENTER=/bin/false AWG_IP=/bin/true "$AWG_NODE" status 2>/dev/null | grep -Fx 'awg_link_count=unknown' >/dev/null || fail_case 28 "status did not print awg_link_count=unknown"
+rm -f "$MROOT/fake-netns/blocked28"
+pass_case 28 "link_scan_fails_closed_on_unreadable_netns"
+
+# Case 29: guard_stop_skips_reused_link_name (HOST-R3-06)
+# The name can move to another link between the scan and the delete: shutdown guard-stop deletes
+# a link only while it is still the amneziawg link with the scanned ifindex.
+MOCK_IP_REUSE="$MROOT/bin/mock-ip-reuse"
+cat > "$MOCK_IP_REUSE" <<'EOF_IPR'
+#!/usr/bin/env bash
+if [ "$*" = "-o link show type amneziawg" ]; then
+	echo "7: awg_live0: <POINTOPOINT,UP>"
+fi
+if [ "$*" = "-o -d link show dev awg_live0" ]; then
+	case "${MOCK_REUSE:-}" in
+		kind) printf '7: awg_live0: <BROADCAST,NOARP> mtu 1500 \\    link/ether 02:00:00:00:00:07 brd ff:ff:ff:ff:ff:ff \\    dummy addrgenmode eui64\n' ;;
+		index) printf '9: awg_live0: <POINTOPOINT,UP> mtu 1420 \\    link/none \\    amneziawg addrgenmode none\n' ;;
+	esac
+fi
+if [ "${1:-}" = "link" ] && [ "${2:-}" = "del" ]; then
+	echo "DELETED" >> "${MOCK_DEL_LOG:-/dev/null}"
+fi
+exit 0
+EOF_IPR
+chmod 0755 "$MOCK_IP_REUSE"
+DEL_LOG29="$MROOT/del29.log"
+for reuse in kind index; do
+	: > "$DEL_LOG29"
+	mkdir -p "$MROOT/sys-awg/parameters"
+	printf '0\n' > "$MROOT/sys-awg/refcnt"
+	run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_MOCK_SYSTEM_STATE=stopping MOCK_REUSE="$reuse" MOCK_DEL_LOG="$DEL_LOG29" AWG_IP="$MOCK_IP_REUSE" AWG_NSENTER=/bin/false AWG_RMMOD="$MOCK_RMMOD_OK" "$AWG_NODE" guard-stop >/dev/null 2>&1
+	[ ! -s "$DEL_LOG29" ] || fail_case 29 "shutdown guard-stop deleted a link whose ${reuse} no longer matched the scan"
+	[ ! -d "$MROOT/sys-awg" ] || fail_case 29 "shutdown guard-stop did not unload after skipping the reused name (${reuse})"
+done
+pass_case 29 "guard_stop_skips_reused_link_name"
+
+# Case 30: mock_system_state_needs_test_hooks (HOST-R3-06)
+# Production runs never read AWG_MOCK_SYSTEM_STATE: without AWG_TEST_HOOKS=1 guard-stop sees a
+# running system and refuses while a link exists.
+DEL_LOG30="$MROOT/del30.log"
+: > "$DEL_LOG30"
+mkdir -p "$MROOT/sys-awg/parameters"
+printf '0\n' > "$MROOT/sys-awg/refcnt"
+run_mock_awg_node env AWG_TEST_HOOKS=0 AWG_SKIP_SYSTEMCTL=1 AWG_MOCK_SYSTEM_STATE=stopping MOCK_DEL_LOG="$DEL_LOG30" AWG_IP="$MOCK_IP_1LINK" AWG_NSENTER=/bin/false AWG_RMMOD="$MOCK_RMMOD_OK" "$AWG_NODE" guard-stop >/dev/null 2>&1
+[ ! -s "$DEL_LOG30" ] || fail_case 30 "guard-stop read AWG_MOCK_SYSTEM_STATE without AWG_TEST_HOOKS=1 and deleted a link"
+[ -d "$MROOT/sys-awg" ] || fail_case 30 "guard-stop read AWG_MOCK_SYSTEM_STATE without AWG_TEST_HOOKS=1 and unloaded"
+grep -Fq 'guard_stop_refused state=running' "$MROOT/state/last_event" || fail_case 30 "missing guard_stop_refused state=running event"
+rm -rf "$MROOT/sys-awg"
+pass_case 30 "mock_system_state_needs_test_hooks"
+
+# Case 31: rollback_fails_closed_before_any_change (HOST-R3-06, H7)
+# awg-rollback.sh stops before 'awg-node disable' and before any SIGTERM when gkos links exist but
+# no non-AmneziaWG worker was found (exit 6), or when a namespace cannot be read (exit 8).
+RB31="$MROOT/rb31"
+mkdir -p "$RB31/proc/500" "$RB31/netns" "$RB31/sys/parameters"
+printf 'PPid:\t1\n' > "$RB31/proc/500/status"
+printf '0\n' > "$RB31/sys/refcnt"
+printf 'Y\n' > "$RB31/sys/parameters/enabled"
+sleep 300 >/dev/null 2>&1 </dev/null &
+RB31_AWG_PID=$!
+mkdir -p "$RB31/proc/${RB31_AWG_PID}"
+printf 'PPid:\t500\n' > "$RB31/proc/${RB31_AWG_PID}/status"
+printf '_PG_CORE_WORKER=1\0_PG_CORE_BACKEND=amneziawg\0' > "$RB31/proc/${RB31_AWG_PID}/environ"
+printf '%s (node) S 500 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 55111 0\n' "$RB31_AWG_PID" > "$RB31/proc/${RB31_AWG_PID}/stat"
+MOCK_RB31_IP="$MROOT/bin/mock-rb31-ip"
+cat > "$MOCK_RB31_IP" <<'EOF_RB31IP'
+#!/usr/bin/env bash
+case "$*" in
+	"-o link show type amneziawg")
+		echo "21: awgrb31: <POINTOPOINT,UP>"
+		;;
+	"-o link show type gkos")
+		echo "31: gk31a: <POINTOPOINT,UP>"
+		echo "32: gk31b: <POINTOPOINT,UP>"
+		;;
+esac
+exit 0
+EOF_RB31IP
+chmod 0755 "$MOCK_RB31_IP"
+RB31_MARK="$MROOT/rb31-node-called"
+MOCK_RB31_NODE="$MROOT/bin/mock-rb31-node"
+cat > "$MOCK_RB31_NODE" <<EOF_RB31N
+#!/usr/bin/env bash
+touch "$RB31_MARK"
+exit 0
+EOF_RB31N
+chmod 0755 "$MOCK_RB31_NODE"
+run_rb31() {
+	env AWG_ALLOW_NONROOT_TEST=1 AWG_NODE_BIN="$MOCK_RB31_NODE" AWG_SYS_MODULE_DIR="$RB31/sys" \
+		AWG_PROC_DIR="$RB31/proc" AWG_RUN_NETNS_DIR="$RB31/netns" AWG_CONTAINER_PID=500 \
+		AWG_IP="$MOCK_RB31_IP" AWG_NSENTER=/bin/false AWG_ROLLBACK_WAIT_SEC=1 AWG_ROLLBACK_TUN_WAIT_SEC=1 \
+		"$@" bash "$AWG_ROLLBACK"
+}
+rb31_alive() {
+	local st
+	st=$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null || true)
+	case "$st" in
+		S|R|D) return 0 ;;
+	esac
+	return 1
+}
+rc=0
+run_rb31 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 6 ] || fail_case 31 "rollback did not stop (exit 6) with gkos links and no non-AmneziaWG worker found (got $rc)"
+[ ! -e "$RB31_MARK" ] || fail_case 31 "rollback ran 'awg-node disable' before refusing"
+rb31_alive "$RB31_AWG_PID" || fail_case 31 "rollback signalled the AmneziaWG worker before refusing"
+printf 'unreadable netns stand-in\n' > "$RB31/netns/blocked31"
+rc=0
+run_rb31 AWG_ROLLBACK_SKIP_GKOS_CHECK=1 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 8 ] || fail_case 31 "rollback did not stop (exit 8) with an unreadable netns (got $rc)"
+[ ! -e "$RB31_MARK" ] || fail_case 31 "rollback ran 'awg-node disable' with an incomplete link scan"
+rm -f "$RB31/netns/blocked31"
+rc=0
+run_rb31 AWG_ROLLBACK_SKIP_GKOS_CHECK=1 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 3 ] || fail_case 31 "rollback with AWG_ROLLBACK_SKIP_GKOS_CHECK=1 did not reach the drain wait (got $rc)"
+[ -e "$RB31_MARK" ] || fail_case 31 "rollback with AWG_ROLLBACK_SKIP_GKOS_CHECK=1 did not run 'awg-node disable'"
+kill -9 "$RB31_AWG_PID" >/dev/null 2>&1 || true
+RB31_AWG_PID=""
+pass_case 31 "rollback_fails_closed_before_any_change"
 
 GKOS_POST_SHA=$(sha256sum "$TROOT/gkos-sbin/gkos-node" "$TROOT/var-lib-gkos/armed")
 [ "$GKOS_PRE_SHA" = "$GKOS_POST_SHA" ] || fail_case 27 "gkos canary files changed!"

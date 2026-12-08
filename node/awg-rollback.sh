@@ -5,6 +5,10 @@
 #   - NEVER reads, copies, or edits .env or secret files
 #   - NEVER restarts the whole node Docker container
 #   - NEVER restarts or drops gkos, wireguard, or xray workers
+# Exit codes: 1 not root; 3 links or refcnt did not drain; 4 unload failed; 6 a non-AmneziaWG worker
+# changed, or gkos links exist and no non-AmneziaWG worker was found (nothing changed then);
+# 7 a former interface did not return as userspace tun; 8 a network namespace could not be read
+# before any change.
 
 set -euo pipefail
 
@@ -24,73 +28,88 @@ if [ "${AWG_ALLOW_NONROOT_TEST:-0}" != "1" ] && [ "$(id -u)" -ne 0 ]; then
 	exit 1
 fi
 
-# Enumerate "<ns_ref>\t<ifname>" across host netns, /run/netns/*, and /proc/[0-9]*/ns/net (BUG-11).
-list_links_all_netns() {
-	local kind="$1"
-	local seen=" "
-	local ns_path ns_id out line ifname
-
-	ns_id=""
-	if [ -e "${AWG_PROC_DIR}/1/ns/net" ]; then
-		ns_id=$(stat -L -c '%d:%i' "${AWG_PROC_DIR}/1/ns/net" 2>/dev/null || true)
-	elif [ -e "${AWG_PROC_DIR}/self/ns/net" ]; then
-		ns_id=$(stat -L -c '%d:%i' "${AWG_PROC_DIR}/self/ns/net" 2>/dev/null || true)
-	fi
-	[ -n "$ns_id" ] && seen=" ${ns_id} "
-
-	out=$("$AWG_IP" -o link show type "$kind" 2>/dev/null || true)
-	if [ -n "$out" ]; then
-		while IFS= read -r line; do
-			ifname=$(printf '%s\n' "$line" | awk -F': ' '{sub(/@.*/, "", $2); print $2}')
-			[ -n "$ifname" ] && printf 'host\t%s\n' "$ifname"
-		done <<EOF
+# Print "<ns_ref>\t<ifname>" for each `ip -o link show` line in $2.
+print_link_names() {
+	local ns_ref="$1" out="$2" line ifname
+	[ -n "$out" ] || return 0
+	while IFS= read -r line; do
+		ifname=$(printf '%s\n' "$line" | awk -F': ' '{sub(/@.*/, "", $2); print $2}')
+		[ -n "$ifname" ] && printf '%s\t%s\n' "$ns_ref" "$ifname"
+	done <<EOF
 $out
 EOF
-	fi
-
-	if command -v "$AWG_NSENTER" >/dev/null 2>&1; then
-		local batch=() stat_lines="" p
-		for p in "${AWG_RUN_NETNS_DIR}"/* "${AWG_PROC_DIR}"/[0-9]*/ns/net; do
-			[ -e "$p" ] || continue
-			batch+=("$p")
-			if [ "${#batch[@]}" -ge 200 ]; then
-				stat_lines="${stat_lines}$(stat -L -c $'%d:%i\t%n' "${batch[@]}" 2>/dev/null || true)"$'\n'
-				batch=()
-			fi
-		done
-		if [ "${#batch[@]}" -gt 0 ]; then
-			stat_lines="${stat_lines}$(stat -L -c $'%d:%i\t%n' "${batch[@]}" 2>/dev/null || true)"$'\n'
-		fi
-		while IFS=$'\t' read -r ns_id ns_path; do
-			[ -n "$ns_id" ] && [ -n "$ns_path" ] || continue
-			case "$seen" in
-				*" ${ns_id} "*) continue ;;
-			esac
-			seen="${seen}${ns_id} "
-			out=$("$AWG_NSENTER" --net="$ns_path" "$AWG_IP" -o link show type "$kind" 2>/dev/null || true)
-			if [ -n "$out" ]; then
-				while IFS= read -r line; do
-					ifname=$(printf '%s\n' "$line" | awk -F': ' '{sub(/@.*/, "", $2); print $2}')
-					[ -n "$ifname" ] && printf '%s\t%s\n' "$ns_path" "$ifname"
-				done <<EOF
-$out
-EOF
-			fi
-		done <<EOF
-$stat_lines
-EOF
-	fi
+	return 0
 }
 
+# Enumerate "<ns_ref>\t<ifname>" across host netns, /run/netns/*, and /proc/[0-9]*/ns/net (BUG-11).
+# Returns 1 when the host read fails or a namespace that still exists could not be read
+# (HOST-R3-06): the list is then incomplete and must not be read as "no links".
+list_links_all_netns() {
+	local kind="$1"
+	local seen=" " failed=" " scan_rc=0 have_nsenter=0 host_id=""
+	local ns_path ns_id out
+
+	if [ -e "${AWG_PROC_DIR}/1/ns/net" ]; then
+		host_id=$(stat -L -c '%d:%i' "${AWG_PROC_DIR}/1/ns/net" 2>/dev/null || true)
+	elif [ -e "${AWG_PROC_DIR}/self/ns/net" ]; then
+		host_id=$(stat -L -c '%d:%i' "${AWG_PROC_DIR}/self/ns/net" 2>/dev/null || true)
+	fi
+	[ -n "$host_id" ] && seen=" ${host_id} "
+
+	if out=$("$AWG_IP" -o link show type "$kind" 2>/dev/null); then
+		print_link_names host "$out"
+	else
+		scan_rc=1
+	fi
+
+	command -v "$AWG_NSENTER" >/dev/null 2>&1 && have_nsenter=1
+	local batch=() stat_lines="" p
+	for p in "${AWG_RUN_NETNS_DIR}"/* "${AWG_PROC_DIR}"/[0-9]*/ns/net; do
+		[ -e "$p" ] || continue
+		batch+=("$p")
+		if [ "${#batch[@]}" -ge 200 ]; then
+			stat_lines="${stat_lines}$(stat -L -c $'%d:%i\t%n' "${batch[@]}" 2>/dev/null || true)"$'\n'
+			batch=()
+		fi
+	done
+	if [ "${#batch[@]}" -gt 0 ]; then
+		stat_lines="${stat_lines}$(stat -L -c $'%d:%i\t%n' "${batch[@]}" 2>/dev/null || true)"$'\n'
+	fi
+	while IFS=$'\t' read -r ns_id ns_path; do
+		[ -n "$ns_id" ] && [ -n "$ns_path" ] || continue
+		case "$seen" in
+			*" ${ns_id} "*) continue ;;
+		esac
+		if [ "$have_nsenter" -eq 1 ] && \
+		   out=$("$AWG_NSENTER" --net="$ns_path" "$AWG_IP" -o link show type "$kind" 2>/dev/null); then
+			seen="${seen}${ns_id} "
+			print_link_names "$ns_path" "$out"
+		elif [ -e "$ns_path" ]; then
+			failed="${failed}${ns_id} "
+		fi
+	done <<EOF
+$stat_lines
+EOF
+	for ns_id in $failed; do
+		case "$seen" in
+			*" ${ns_id} "*) ;;
+			*) scan_rc=1 ;;
+		esac
+	done
+	return "$scan_rc"
+}
+
+# Print the number of <kind> links in every namespace; returns 1 when the scan was incomplete.
 count_links_all_netns() {
 	local kind="$1"
-	local entries
-	entries=$(list_links_all_netns "$kind")
+	local entries scan_rc=0
+	entries=$(list_links_all_netns "$kind") || scan_rc=1
 	if [ -z "$entries" ]; then
 		printf '0\n'
 	else
 		printf '%s\n' "$entries" | wc -l | tr -d '[:space:]'
 	fi
+	return "$scan_rc"
 }
 
 read_refcnt() {
@@ -274,11 +293,27 @@ check_tun_with_gk_alias() {
 	return 0
 }
 
-GKOS_BEFORE=$(count_links_all_netns gkos)
+SCAN_OK=1
+GKOS_BEFORE=$(count_links_all_netns gkos) || SCAN_OK=0
 NON_AWG_PID_BEFORE=$(find_non_awg_worker_pids)
 NON_AWG_SIG_BEFORE=$(find_non_awg_worker_signatures)
 
-FORMER_LINKS=$(list_links_all_netns amneziawg)
+FORMER_LINKS=$(list_links_all_netns amneziawg) || SCAN_OK=0
+
+# HOST-R3-06: an incomplete scan cannot tell "no links" from "links in a namespace that could not
+# be read"; while the module is loaded, stop before anything changes.
+if [ "$SCAN_OK" -ne 1 ] && [ -d "$AWG_SYS_MODULE_DIR" ]; then
+	echo "FATAL: a network namespace could not be read, so the amneziawg and gkos link lists are incomplete; nothing was changed. Next step: check that 'ip' and 'nsenter' work as root, then retry." >&2
+	exit 8
+fi
+
+# H7 / HOST-R3-03: before AmneziaWG workers are stopped while gkos links exist, the non-AmneziaWG
+# workers must be found, or the PID+starttime check in step 5 proves nothing.
+if [ -d "$AWG_SYS_MODULE_DIR" ] && [ -n "$FORMER_LINKS" ] && [ "$GKOS_BEFORE" -gt 0 ] && \
+   [ -z "$NON_AWG_SIG_BEFORE" ] && [ "${AWG_ROLLBACK_SKIP_GKOS_CHECK:-0}" != "1" ]; then
+	echo "FATAL: ${GKOS_BEFORE} gkos link(s) exist but no non-AmneziaWG core worker was found in the node container's process tree; nothing was changed. Next step: set AWG_CONTAINER_PID to the node container's main PID and retry, or set AWG_ROLLBACK_SKIP_GKOS_CHECK=1 to roll back without the gkos worker check." >&2
+	exit 6
+fi
 
 # 1. Always persist /var/lib/amneziawg/disabled and set /sys/module/amneziawg/parameters/enabled = N
 "$AWG_NODE_BIN" disable
@@ -293,7 +328,7 @@ if [ ! -d "$AWG_SYS_MODULE_DIR" ] || [ -z "$FORMER_LINKS" ]; then
 	else
 		KO_NOOP_STATE="loaded_disabled"
 	fi
-	GKOS_AFTER=$(count_links_all_netns gkos)
+	GKOS_AFTER=$(count_links_all_netns gkos) || GKOS_AFTER="unknown"
 	NON_AWG_PID_AFTER=$(find_non_awg_worker_pids)
 	printf 'ROLLBACK_OK userspace=active amneziawg_ko=%s noop=true gkos_links=%s gkos_pid=%s\n' \
 		"$KO_NOOP_STATE" "$GKOS_AFTER" "${NON_AWG_PID_AFTER:-none}"
@@ -318,34 +353,39 @@ fi
 elapsed_ticks=0
 max_ticks=$(( AWG_ROLLBACK_WAIT_SEC * 5 ))
 while [ "$elapsed_ticks" -lt "$max_ticks" ]; do
-	awg_links=$(count_links_all_netns amneziawg)
+	scan_ok=1
+	awg_links=$(count_links_all_netns amneziawg) || scan_ok=0
 	refcnt=$(read_refcnt)
-	if [ "$awg_links" -eq 0 ] && { [ ! -d "$AWG_SYS_MODULE_DIR" ] || [ "$refcnt" -eq 0 ]; }; then
+	if [ "$scan_ok" -eq 1 ] && [ "$awg_links" -eq 0 ] && { [ ! -d "$AWG_SYS_MODULE_DIR" ] || [ "$refcnt" -eq 0 ]; }; then
 		break
 	fi
 	sleep 0.2
 	elapsed_ticks=$(( elapsed_ticks + 1 ))
 done
 
-awg_links=$(count_links_all_netns amneziawg)
+scan_ok=1
+awg_links=$(count_links_all_netns amneziawg) || scan_ok=0
 refcnt=$(read_refcnt)
-if [ "$awg_links" -ne 0 ] || { [ -d "$AWG_SYS_MODULE_DIR" ] && [ "$refcnt" -ne 0 ]; }; then
-	echo "FATAL: amneziawg still active after ${AWG_ROLLBACK_WAIT_SEC}s (links=${awg_links} refcnt=${refcnt}). Next step: inspect 'awg-node status' and 'docker logs <node-container>' before retrying." >&2
+if [ "$scan_ok" -ne 1 ] || [ "$awg_links" -ne 0 ] || { [ -d "$AWG_SYS_MODULE_DIR" ] && [ "$refcnt" -ne 0 ]; }; then
+	echo "FATAL: amneziawg still active after ${AWG_ROLLBACK_WAIT_SEC}s (links=${awg_links} scan_complete=${scan_ok} refcnt=${refcnt}). Next step: inspect 'awg-node status' and 'docker logs <node-container>' before retrying." >&2
 	exit 3
 fi
 
 # 4. Unload amneziawg.ko cleanly via host crash-guard CLI
-"$AWG_NODE_BIN" stop
+if ! "$AWG_NODE_BIN" stop; then
+	echo "FATAL: 'awg-node stop' refused to unload amneziawg.ko (see its message above). Next step: run 'awg-node status' and retry the rollback." >&2
+	exit 4
+fi
 if [ -d "$AWG_SYS_MODULE_DIR" ]; then
 	echo "FATAL: amneziawg.ko still loaded at ${AWG_SYS_MODULE_DIR}. Next step: check 'dmesg | tail -n 50' and 'awg-node status'." >&2
 	exit 4
 fi
 
 # 5. Assert zero non-AWG (gkos/WireGuard/Xray) worker disruption (HOST-12 / HOST-R3-03: PID + starttime)
-GKOS_AFTER=$(count_links_all_netns gkos)
+GKOS_AFTER=$(count_links_all_netns gkos) || GKOS_AFTER="unknown"
 NON_AWG_PID_AFTER=$(find_non_awg_worker_pids)
 NON_AWG_SIG_AFTER=$(find_non_awg_worker_signatures)
-if [ "$GKOS_BEFORE" -ne "$GKOS_AFTER" ]; then
+if [ "$GKOS_BEFORE" != "$GKOS_AFTER" ]; then
 	echo "WARN: gkos link count changed concurrently during rollback (${GKOS_BEFORE} -> ${GKOS_AFTER}); verifying worker PID+starttime" >&2
 fi
 if [ -n "$NON_AWG_SIG_BEFORE" ] && [ "$NON_AWG_SIG_BEFORE" != "$NON_AWG_SIG_AFTER" ]; then
