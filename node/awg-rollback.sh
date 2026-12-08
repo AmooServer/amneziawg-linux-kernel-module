@@ -42,10 +42,10 @@ EOF
 }
 
 # Print up to five namespace paths that cannot be read, for the operator message of a stopped
-# rollback (round 4, P3-1). Paths into the host namespace, read directly, and repeated paths to
-# one namespace are skipped.
+# rollback (round 4, P3-1). Paths into the host namespace, read directly, are skipped,
+# as is a namespace that another path could read; each namespace is read and named once.
 unreadable_netns_paths() {
-	local p id host_id="" listed=" " n=0
+	local p id host_id="" ok_ids=" " bad_ids=" " bad="" n=0 k=0
 	if [ -e "${AWG_PROC_DIR}/1/ns/net" ]; then
 		host_id=$(stat -L -c '%d:%i' "${AWG_PROC_DIR}/1/ns/net" 2>/dev/null || true)
 	fi
@@ -56,21 +56,44 @@ unreadable_netns_paths() {
 	for p in "${AWG_RUN_NETNS_DIR}"/* "${AWG_PROC_DIR}"/[0-9]*/ns/net; do
 		[ -e "$p" ] || continue
 		id=$(stat -L -c '%d:%i' "$p" 2>/dev/null || true)
+		if [ -z "$id" ]; then
+			k=$((k + 1))
+			id="nostat${k}"
+		fi
 		if [ -n "$host_id" ] && [ "$id" = "$host_id" ]; then
 			continue
 		fi
-		case "$listed" in
+		case "$ok_ids" in
 			*" ${id} "*) continue ;;
 		esac
-		if ! "$AWG_NSENTER" --net="$p" "$AWG_IP" -o link show type amneziawg >/dev/null 2>&1 && [ -e "$p" ]; then
-			listed="${listed}${id} "
-			printf '%s\n' "$p"
-			n=$((n + 1))
-			if [ "$n" -ge 5 ]; then
-				break
-			fi
+		if "$AWG_NSENTER" --net="$p" "$AWG_IP" -o link show type amneziawg >/dev/null 2>&1; then
+			ok_ids="${ok_ids}${id} "
+			continue
 		fi
+		[ -e "$p" ] || continue
+		case "$bad_ids" in
+			*" ${id} "*) ;;
+			*)
+				bad_ids="${bad_ids}${id} "
+				bad="${bad}${id} ${p}
+"
+				;;
+		esac
 	done
+	# As in the scan, a namespace is unreadable only when no path to it could be read.
+	while read -r id p; do
+		[ -n "$id" ] || continue
+		case "$ok_ids" in
+			*" ${id} "*) continue ;;
+		esac
+		printf '%s\n' "$p"
+		n=$((n + 1))
+		if [ "$n" -ge 5 ]; then
+			break
+		fi
+	done <<-AWG_UNREADABLE_LIST
+	$bad
+	AWG_UNREADABLE_LIST
 	return 0
 }
 

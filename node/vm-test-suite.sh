@@ -1049,7 +1049,7 @@ K15_ROUNDS="${SUITE_TMP}/k15.rounds"
 	while :; do
 		i=$(( (i + 1) % 250 ))
 		n=$(( n + 1 ))
-		printf '%d\n' "$n" > "$K15_ROUNDS"
+		printf '%d\n' "$n" > "${K15_ROUNDS}.tmp" && mv -f "${K15_ROUNDS}.tmp" "$K15_ROUNDS"
 		printf '%d\n' $(( i % 2 )) > "$K15_P/bogus_endpoints"
 		printf '10.%d.0.0/16\n' "$i" > "$K15_P/bogus_endpoints_prefix"
 		printf 'fd%02x::/16\n' "$i" > "$K15_P/bogus_endpoints_prefix6"

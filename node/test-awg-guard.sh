@@ -990,7 +990,27 @@ run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_MOCK_SYSTEM_STATE=running AWG_NSE
 [ -f "$MROOT/state/armed" ] || fail_case 28 "runtime guard-stop disarmed although a netns could not be read"
 grep -Fq 'scan_complete=0' "$MROOT/state/last_event" || fail_case 28 "guard_stop_refused event lacks scan_complete=0"
 run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_NSENTER=/bin/false AWG_IP=/bin/true "$AWG_NODE" status 2>/dev/null | grep -Fx 'awg_link_count=unknown' >/dev/null || fail_case 28 "status did not print awg_link_count=unknown"
-rm -f "$MROOT/fake-netns/blocked28"
+# The refusal names only a namespace that no path could read: blocked28b is the same file as
+# ok28b, which the mock nsenter reads, so the message names blocked28 alone (round 4 review).
+MOCK_NSENTER_SEL="$MROOT/bin/mock-nsenter-sel"
+cat > "$MOCK_NSENTER_SEL" <<'EOF_NSS'
+#!/usr/bin/env bash
+case "${1:-}" in --net=*blocked*) exit 1 ;; esac
+shift
+exec "$@"
+EOF_NSS
+chmod +x "$MOCK_NSENTER_SEL"
+printf 'second path stand-in\n' > "$MROOT/fake-netns/ok28b"
+ln -f "$MROOT/fake-netns/ok28b" "$MROOT/fake-netns/blocked28b"
+rc=0
+err28b=$(run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_NSENTER="$MOCK_NSENTER_SEL" AWG_IP=/bin/true AWG_RMMOD="$MOCK_RMMOD_OK" "$AWG_NODE" stop 2>&1 >/dev/null) || rc=$?
+[ "$rc" -eq 2 ] || fail_case 28 "stop did not refuse with one unreadable netns among readable ones (got $rc)"
+printf '%s\n' "$err28b" | grep -Fq "fake-netns/blocked28)" || fail_case 28 "the refusal did not name blocked28 alone"
+if printf '%s\n' "$err28b" | grep -Fq "blocked28b"; then
+	fail_case 28 "the refusal named a namespace that another path could read"
+fi
+[ -d "$MROOT/sys-awg" ] || fail_case 28 "stop unloaded the module although a netns could not be read"
+rm -f "$MROOT/fake-netns/blocked28" "$MROOT/fake-netns/blocked28b" "$MROOT/fake-netns/ok28b"
 pass_case 28 "link_scan_fails_closed_on_unreadable_netns"
 
 # Case 29: guard_stop_skips_reused_link_name (HOST-R3-06)
