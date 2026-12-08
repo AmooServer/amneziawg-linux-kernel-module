@@ -1013,6 +1013,41 @@ fi
 rm -f "$MROOT/fake-netns/blocked28" "$MROOT/fake-netns/blocked28b" "$MROOT/fake-netns/ok28b"
 pass_case 28 "link_scan_fails_closed_on_unreadable_netns"
 
+# Case 32: stop_rescans_before_rmmod (round 4 review P3-4)
+# rmmod destroys every amneziawg link in every namespace, so stop checks again just before it.
+# The mock ip shows a link in the host namespace from its second host-namespace read on, which is
+# that rescan; reads inside a namespace go through the mock nsenter and see no link.
+[ -d "$MROOT/sys-awg" ] || fail_case 32 "precondition: module not loaded after case 28"
+MOCK_IP_LATE="$MROOT/bin/mock-ip-late"
+LATE_COUNT="$MROOT/late-ip-count"
+rm -f "$LATE_COUNT"
+cat > "$MOCK_IP_LATE" <<EOF_IPL
+#!/usr/bin/env bash
+[ -n "\${MOCK_IN_NS:-}" ] && exit 0
+n=\$(( \$(cat "$LATE_COUNT" 2>/dev/null || echo 0) + 1 ))
+printf '%d\n' "\$n" > "$LATE_COUNT"
+if [ "\$n" -ge 2 ]; then
+	printf '%s\n' '41: awg_late: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000'
+fi
+exit 0
+EOF_IPL
+chmod 0755 "$MOCK_IP_LATE"
+MOCK_NSENTER_TAG="$MROOT/bin/mock-nsenter-tag"
+cat > "$MOCK_NSENTER_TAG" <<'EOF_NST'
+#!/usr/bin/env bash
+shift
+MOCK_IN_NS=1 exec "$@"
+EOF_NST
+chmod 0755 "$MOCK_NSENTER_TAG"
+rc=0
+err32=$(run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_NSENTER="$MOCK_NSENTER_TAG" AWG_IP="$MOCK_IP_LATE" AWG_RMMOD="$MOCK_RMMOD_OK" "$AWG_NODE" stop 2>&1 >/dev/null) || rc=$?
+[ "$rc" -eq 2 ] || fail_case 32 "stop did not refuse (exit 2) when a link appeared before rmmod (got $rc)"
+printf '%s\n' "$err32" | grep -Fq "refusing unload while 1 amneziawg interface(s)" || fail_case 32 "the refusal did not count the link that appeared after the first check"
+[ -d "$MROOT/sys-awg" ] || fail_case 32 "stop unloaded the module over a link created after the first check"
+[ "$(cat "$LATE_COUNT" 2>/dev/null)" = "2" ] || fail_case 32 "expected two host-namespace scans, saw $(cat "$LATE_COUNT" 2>/dev/null || echo none)"
+rm -f "$LATE_COUNT"
+pass_case 32 "stop_rescans_before_rmmod"
+
 # Case 29: guard_stop_skips_reused_link_name (HOST-R3-06)
 # The name can move to another link between the scan and the delete: shutdown guard-stop deletes
 # a link only while it is still the amneziawg link with the scanned ifindex.
