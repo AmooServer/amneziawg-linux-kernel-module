@@ -12,6 +12,7 @@
 extern int bogus_endpoints;
 extern char *bogus_endpoints_prefix;
 extern char *bogus_endpoints_prefix6;
+void wg_bogus_prefix_store(char *buf, size_t size, const char *clean);
 
 int wg_genl_mcast_peer_unknown(struct wg_device *wg, const u8 pubkey[NOISE_PUBLIC_KEY_LEN],
 	                           struct endpoint *endpoint);

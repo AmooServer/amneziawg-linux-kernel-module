@@ -27,6 +27,7 @@
 #include <linux/in6.h>
 #include <linux/inetdevice.h>
 #include <linux/byteorder/generic.h>
+#include <linux/seqlock.h>
 
 #define AWG_MAX_ISPEC_LEN 1200
 #define AWG_MAX_ISPEC_PKT_SIZE 1200
@@ -40,6 +41,31 @@ static char bogus_prefix6_buf[INET6_ADDRSTRLEN + 8] = "ff80::/16";
 int bogus_endpoints = 0;
 char *bogus_endpoints_prefix = bogus_prefix4_buf;
 char *bogus_endpoints_prefix6 = bogus_prefix6_buf;
+
+/*
+ * KSRC-R3-06: the parameter setters in main.c rewrite these strings while get_peer() may be
+ * parsing them for a dump. Setters write through wg_bogus_prefix_store() under this seqlock;
+ * get_peer() parses copies taken under it.
+ */
+static DEFINE_SEQLOCK(bogus_prefix_lock);
+
+void wg_bogus_prefix_store(char *buf, size_t size, const char *clean)
+{
+	write_seqlock(&bogus_prefix_lock);
+	strscpy(buf, clean, size);
+	write_sequnlock(&bogus_prefix_lock);
+}
+
+static void bogus_prefix_snapshot(char *v4, size_t v4_size, char *v6, size_t v6_size)
+{
+	unsigned int seq;
+
+	do {
+		seq = read_seqbegin(&bogus_prefix_lock);
+		strscpy(v4, bogus_endpoints_prefix, v4_size);
+		strscpy(v6, bogus_endpoints_prefix6, v6_size);
+	} while (read_seqretry(&bogus_prefix_lock, seq));
+}
 
 static struct genl_family genl_family;
 
@@ -295,18 +321,26 @@ get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 	struct allowedips_node *allowedips_node = ctx->next_allowedip;
 	struct ipv4_prefix prefix;
 	struct ipv6_prefix prefix6;
-	bool fail;
+	char prefix4_str[INET_ADDRSTRLEN + 8];
+	char prefix6_str[INET6_ADDRSTRLEN + 8];
+	bool bogus, fail;
 	int ret;
 
 	if (!peer_nest)
 		return -EMSGSIZE;
 
-	if (READ_ONCE(bogus_endpoints)) {
-		ret = parse_ipv4_prefix(bogus_endpoints_prefix, &prefix);
+	/*
+	 * KSRC-R3-06: read the switch once, so the endpoint code below never uses a prefix this
+	 * call did not parse, and parse a consistent copy of both prefixes.
+	 */
+	bogus = READ_ONCE(bogus_endpoints);
+	if (bogus) {
+		bogus_prefix_snapshot(prefix4_str, sizeof(prefix4_str), prefix6_str, sizeof(prefix6_str));
+		ret = parse_ipv4_prefix(prefix4_str, &prefix);
 		if (ret < 0)
 			goto err;
 
-		ret = parse_ipv6_prefix(bogus_endpoints_prefix6, &prefix6);
+		ret = parse_ipv6_prefix(prefix6_str, &prefix6);
 		if (ret < 0)
 			goto err;
 	}
@@ -353,7 +387,7 @@ get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 		if (peer->endpoint.addr.sa_family == AF_INET) {
 			struct sockaddr_in addr4 = peer->endpoint.addr4;
 
-			if (READ_ONCE(bogus_endpoints)) {
+			if (bogus) {
 				ret = generate_ipv4_address_with_prefix(&prefix, &addr4.sin_addr.s_addr);
 				if (ret < 0)
 					fail = true;
@@ -364,7 +398,7 @@ get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 		} else if (peer->endpoint.addr.sa_family == AF_INET6) {
 			struct sockaddr_in6 addr6 = peer->endpoint.addr6;
 
-			if (READ_ONCE(bogus_endpoints)) {
+			if (bogus) {
 				ret = generate_ipv6_address_with_prefix(&prefix6, addr6.sin6_addr.s6_addr);
 				if (ret < 0)
 					fail = true;

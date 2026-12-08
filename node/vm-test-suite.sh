@@ -630,6 +630,8 @@ SUITE_TMP=$(mktemp -d)
 cleanup_suite() {
 	ip netns del ns_srv >/dev/null 2>&1 || true
 	ip netns del ns_cli >/dev/null 2>&1 || true
+	ip netns del ns_k15s >/dev/null 2>&1 || true
+	ip netns del ns_k15c >/dev/null 2>&1 || true
 	rm -rf "$SUITE_TMP"
 }
 trap cleanup_suite EXIT
@@ -727,6 +729,7 @@ AWG_SKIP_SYSTEMCTL=1 \
 AWG_OPT_DIR="$K10_ROOT/opt" \
 AWG_STATE_DIR="$K10_ROOT/state" \
 AWG_LOCK_FILE="$K10_ROOT/awg-node.lock" \
+AWG_TEST_HOOKS=1 \
 AWG_MOCK_SYSTEM_STATE=stopping \
 AWG_SKIP_SYSTEMCTL=1 \
 	"${SCRIPT_DIR}/awg-node" guard-stop >/dev/null
@@ -735,10 +738,10 @@ assert_zero_dmesg_warns K10
 ok_k K10 "cold-boot guard-start auto-resolved modinfo dependencies before wireguard load"
 
 else
+	# Stages 2 and 3 skip K10; K01 below loads wireguard, gkos and amneziawg in that order.
 	modprobe udp_tunnel 2>/dev/null || true
 	modprobe ip6_udp_tunnel 2>/dev/null || true
 	modprobe libcurve25519 2>/dev/null || true
-	/sbin/insmod "$AWG_KO"
 fi
 
 # ==============================================================================
@@ -915,7 +918,7 @@ ip netns exec ns_cli "$AWG_NL_HELPER" set awg0 "i1=<b deadbeef>" "i2=<d 4>" >/de
 ip netns exec ns_cli "$AWG_NL_HELPER" get awg0 | grep -Fqx 'i1=<b 0x55aa>' || fail_k K11 "KSRC-04 partial commit occurred on i1 when i2 failed"
 ip netns exec ns_cli "$AWG_NL_HELPER" set awg0 "i1=" "i2="
 assert_zero_dmesg_warns K11
-ok_k K11 "all amneziawg-go v3.1.20261116 I-packet grammar vectors and KSRC-04 atomicity verified"
+ok_k K11 "kernel strict subset of the amneziawg-go v3.1.20261116 I-packet grammar: accepted vectors round-trip, rejected forms return EINVAL with no partial change (KSRC-04)"
 
 # ==============================================================================
 # K12: Netlink Dump Zero-Peer-Frame-1 Forward Progress Proof (BUG-16 / KSRC-R3-01)
@@ -1013,6 +1016,76 @@ ip netns exec ns_cli "$AWG_NL_HELPER" set awg0 s1=16 s2=20 s3=12 s4=24 "hpkey=${
 ip netns exec ns_cli ping -c 3 -W 3 10.66.0.1 >/dev/null || fail_k K14 "traffic did not recover after rapid HP rotation flood"
 assert_zero_dmesg_warns K14
 ok_k K14 "rapid RCU HeaderProtectionKey rotation/clear under live traffic flood passed ($(lockdep_note))"
+
+# ==============================================================================
+# K15: bogus_endpoints writes during dumps + unknown-peer flood (KSRC-R3-06)
+# ==============================================================================
+K15_P=/sys/module/amneziawg/parameters
+ip netns add ns_k15s
+ip netns add ns_k15c
+ip link add k15s type veth peer name k15c
+ip link set k15s netns ns_k15s
+ip link set k15c netns ns_k15c
+ip -n ns_k15s addr add 172.32.0.1/24 dev k15s
+ip -n ns_k15c addr add 172.32.0.2/24 dev k15c
+ip -n ns_k15s link set lo up
+ip -n ns_k15c link set lo up
+ip -n ns_k15s link set k15s up
+ip -n ns_k15c link set k15c up
+ip -n ns_k15s link add awg_k15 type amneziawg
+ip netns exec ns_k15s "$AWG_NL_HELPER" set awg_k15 "privkey=$(rand_hex32)" port=43131 \
+	"peer=$(rand_hex32)" endpoint=172.32.0.9:40000 aip4=10.69.0.9/32
+PUB_K15=$(ip netns exec ns_k15s "$AWG_NL_HELPER" get awg_k15 | sed -n 's/^pubkey=//p')
+[ -n "$PUB_K15" ] || fail_k K15 "server public key not read back"
+ip -n ns_k15s link set awg_k15 up
+
+# Flip bogus_endpoints and rewrite both prefixes in a loop while 50 dumps read them. Each dump
+# must parse one consistent copy: before the fix a dump could read a half-written prefix, or use a
+# prefix it never parsed when the switch flipped between its two reads.
+(
+	i=0
+	while :; do
+		i=$(( (i + 1) % 250 ))
+		printf '%d\n' $(( i % 2 )) > "$K15_P/bogus_endpoints"
+		printf '10.%d.0.0/16\n' "$i" > "$K15_P/bogus_endpoints_prefix"
+		printf 'fd%02x::/16\n' "$i" > "$K15_P/bogus_endpoints_prefix6"
+	done
+) &
+BG_K15=$!
+for _ in $(seq 1 50); do
+	if ! ip netns exec ns_k15s "$AWG_NL_HELPER" get awg_k15 >/dev/null; then
+		kill "$BG_K15" 2>/dev/null || true
+		fail_k K15 "dump failed while the bogus_endpoints parameters were rewritten"
+	fi
+done
+kill "$BG_K15" 2>/dev/null || true
+wait "$BG_K15" 2>/dev/null || true
+printf '0\n' > "$K15_P/bogus_endpoints"
+printf '127.0.0.0/8\n' > "$K15_P/bogus_endpoints_prefix"
+printf 'ff80::/16\n' > "$K15_P/bogus_endpoints_prefix6"
+
+# 24 interfaces with keys the server does not know: each initiation takes the unknown-peer path
+# and the clients retry about every 5 s. The module-private budget must not print "callbacks
+# suppressed" at warning level, as the kernel-wide net_ratelimit() did.
+for n in $(seq 1 24); do
+	ip -n ns_k15c link add "awgu${n}" type amneziawg
+	ip netns exec ns_k15c "$AWG_NL_HELPER" set "awgu${n}" "privkey=$(rand_hex32)" port=$(( 43200 + n )) \
+		"peer=${PUB_K15}" endpoint=172.32.0.1:43131 aip4=10.70.0.1/32
+	ip -n ns_k15c addr add "10.70.${n}.2/32" dev "awgu${n}"
+	ip -n ns_k15c link set "awgu${n}" up
+done
+K15_PINGS=""
+for n in $(seq 1 24); do
+	ip netns exec ns_k15c ping -c 1 -W 1 -I "awgu${n}" 10.70.0.1 >/dev/null 2>&1 &
+	K15_PINGS="${K15_PINGS} $!"
+done
+# shellcheck disable=SC2086
+wait $K15_PINGS || true
+sleep 12
+ip netns del ns_k15c
+ip netns del ns_k15s
+assert_zero_dmesg_warns K15
+ok_k K15 "bogus_endpoints writes during 50 dumps and a 24-key unknown-peer handshake flood passed with no ratelimit warning ($(lockdep_note))"
 
 fi
 if [ "$AWG_VM_STAGE" = "2" ]; then

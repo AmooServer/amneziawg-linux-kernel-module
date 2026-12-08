@@ -85,7 +85,7 @@ static int bogus_prefix4_set(const char *val, const struct kernel_param *kp)
 
 	if (ret < 0)
 		return ret;
-	strscpy(*(char **)kp->arg, clean, sizeof(clean));
+	wg_bogus_prefix_store(*(char **)kp->arg, sizeof(clean), clean);
 	return 0;
 }
 
@@ -96,7 +96,7 @@ static int bogus_prefix6_set(const char *val, const struct kernel_param *kp)
 
 	if (ret < 0)
 		return ret;
-	strscpy(*(char **)kp->arg, clean, sizeof(clean));
+	wg_bogus_prefix_store(*(char **)kp->arg, sizeof(clean), clean);
 	return 0;
 }
 
