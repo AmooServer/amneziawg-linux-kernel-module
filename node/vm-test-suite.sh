@@ -872,6 +872,11 @@ ip netns exec ns_cli ping -c 3 -W 3 10.66.0.1 >/dev/null || fail_k K02 "outer IP
 assert_zero_dmesg_warns K02
 ok_k K02 "standard profile + ranged-header profile + I1/HeaderProtectionKey dual-stack verified"
 
+# One 1120-byte <b> tag for K12 (stage 1) and K06 (stage 3). It is set outside the stage
+# blocks so an AWG_VM_STAGE=3 boot does not stop at K06 on an unbound variable.
+HEX_1114=$(printf 'a5%.0s' $(seq 1 557))
+TAG_1120="<b 0x${HEX_1114}>"
+
 if [ "$AWG_VM_STAGE" = "all" ] || [ "$AWG_VM_STAGE" = "1" ]; then
 # ==============================================================================
 # K11: i_packet_vectors Grammar Parity & Invalid Rejection (BUG-15 + KSRC-04)
@@ -927,8 +932,6 @@ ok_k K11 "kernel strict subset of the amneziawg-go v3.1.20261116 I-packet gramma
 # inside a 3776B NLMSG_GOODSIZE dump skb, leaving 56B (< 172B minimum peer nest) so ZERO
 # peers fit in frame 1 (frame1_peers=0); without ctx->device_sent forward progress, frame 2
 # re-emits the device header forever (-ELOOP).
-HEX_1114=$(printf 'a5%.0s' $(seq 1 557))
-TAG_1120="<b 0x${HEX_1114}>"
 [ "${#TAG_1120}" -eq 1120 ] || fail_k K12 "expected 1120-byte tag, got ${#TAG_1120}"
 
 ip netns exec ns_srv "$AWG_NL_HELPER" set awg0 "i1=${TAG_1120}" "i2=${TAG_1120}" "i3=${TAG_1120}"
@@ -1282,6 +1285,12 @@ ok_k K08 "tc HTB + IFB mirred + nftables NAT with s4=24 and content_padding_addi
 # ==============================================================================
 # K07: 50-Cycle insmod / traffic / rmmod amneziawg Soak Alongside Active gkos.ko
 # ==============================================================================
+# K07 brings its own client key pair. It used to borrow K13's key, which only stage 1 sets,
+# so an AWG_VM_STAGE=3 boot stopped on an unbound variable before the soak.
+PRIV_C_K07=$(rand_hex32)
+ip netns exec ns_cli "$AWG_NL_HELPER" set awg0 "privkey=${PRIV_C_K07}"
+PUB_C_K07=$(ip netns exec ns_cli "$AWG_NL_HELPER" get awg0 | sed -n 's/^pubkey=//p')
+[ -n "$PUB_C_K07" ] || fail_k K07 "could not read the K07 client public key"
 ip -n ns_srv link del awg0
 ip -n ns_cli link del awg0
 
@@ -1299,8 +1308,8 @@ for cycle in $(seq 1 50); do
 	ip -n ns_srv link add awg_s type amneziawg
 	ip -n ns_cli link add awg_s type amneziawg
 	ip netns exec ns_srv "$AWG_NL_HELPER" set awg_s "privkey=${PRIV_S}" port=42131 \
-		"peer=${PUB_C}" endpoint=172.31.0.2:42132 aip4=10.67.0.2/32
-	ip netns exec ns_cli "$AWG_NL_HELPER" set awg_s "privkey=${PRIV_C_K13}" port=42132 \
+		"peer=${PUB_C_K07}" endpoint=172.31.0.2:42132 aip4=10.67.0.2/32
+	ip netns exec ns_cli "$AWG_NL_HELPER" set awg_s "privkey=${PRIV_C_K07}" port=42132 \
 		"peer=${PUB_S}" endpoint=172.31.0.1:42131 aip4=10.67.0.1/32
 	ip -n ns_srv addr add 10.67.0.1/24 dev awg_s
 	ip -n ns_cli addr add 10.67.0.2/24 dev awg_s
