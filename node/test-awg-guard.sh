@@ -1285,6 +1285,7 @@ case "\$*" in
 		;;
 	"-d link show dev awgrb35")
 		if [ "\$st" = tun ]; then
+			[ ! -f "$RB35/on-exit" ] || echo tun_check >> "$RB35/order.log"
 			echo "21: awgrb35: <POINTOPOINT,UP> mtu 1420"
 			echo "    link/none  promiscuity 0"
 			echo "    tun type tun pi off alias gk:awgrb35"
@@ -1295,7 +1296,22 @@ exit 0
 EOF_RB35IP
 cat > "$RB35/bin/node" <<EOF_RB35N
 #!/usr/bin/env bash
-if [ "\${1:-}" = stop ]; then rm -rf "$RB35/sys"; fi
+if [ "\${1:-}" = stop ]; then
+	rm -rf "$RB35/sys"
+	# Case 36: a worker child that shows up after the first signature is gone again (status and
+	# environ left, no stat) when the second signature reads it.
+	if [ -s "$RB35/plant-vanished" ]; then
+		v=\$(cat "$RB35/plant-vanished")
+		mkdir -p "$RB35/proc/\$v"
+		printf 'PPid:\t700\n' > "$RB35/proc/\$v/status"
+		printf '_PG_CORE_WORKER=1\0' > "$RB35/proc/\$v/environ"
+	fi
+	# Case 37: a child of the terminated AmneziaWG worker outlives it and is reparented to the root.
+	if [ -s "$RB35/plant-orphan" ]; then
+		o=\$(cat "$RB35/plant-orphan")
+		printf 'PPid:\t500\n' > "$RB35/proc/\$o/status"
+	fi
+fi
 exit 0
 EOF_RB35N
 chmod 0755 "$RB35/bin/ip" "$RB35/bin/node"
@@ -1314,7 +1330,7 @@ run_rb35() {
 	mkdir -p "$RB35/proc/4999"
 	ln -s "$RB35/gone-4999" "$RB35/proc/4999/status"
 	(
-		trap 'for c in '"$renamed"'; do mv "'"$RB35"'/proc/$c" "'"$RB35"'/proc/$((c + 1000))"; done; printf "tun\n" > "'"$RB35"'/link-state"; exit 0' TERM
+		trap 'for c in '"$renamed"'; do mv "'"$RB35"'/proc/$c" "'"$RB35"'/proc/$((c + 1000))"; done; printf "tun\n" > "'"$RB35"'/link-state"; [ ! -f "'"$RB35"'/on-exit" ] || . "'"$RB35"'/on-exit"; exit 0' TERM
 		while :; do sleep 0.1; done
 	) >/dev/null 2>&1 </dev/null &
 	RB35_AWG_PID=$!
@@ -1347,6 +1363,52 @@ out35=$(run_rb35 '701 702' 2>&1) || rc=$?
 [ "$rc" -eq 6 ] || fail_case 35 "rollback did not exit 6 when a non-AmneziaWG worker's children were replaced (got $rc)"
 printf '%s\n' "$out35" | grep -Fq 'FATAL: non-AWG worker process changed' || fail_case 35 "no FATAL for a replaced non-AmneziaWG worker child: $out35"
 pass_case 35 "rollback_ignores_awg_worker_descendants"
+
+# Case 36: rollback_skips_vanished_worker_children (non-AWG worker check, exit 6)
+# A worker child that exits while the second signature is taken was listed with start time 0 and
+# tripped exit 6 (seen live as "<pid>:0"). A process that is gone is not a changed worker.
+printf '7001\n' > "$RB35/plant-vanished"
+rc=0
+out36=$(run_rb35 '61001 61002 61003' 2>&1) || rc=$?
+rm -f "$RB35/plant-vanished"
+[ "$rc" -eq 0 ] || fail_case 36 "rollback exited $rc when a worker child vanished during the second signature: $out36"
+printf '%s\n' "$out36" | grep -Fq 'ROLLBACK_OK userspace=active amneziawg_ko=unloaded' || fail_case 36 "no ROLLBACK_OK after a worker child vanished: $out36"
+printf '%s\n' "$out36" | grep -Eq 'gkos_pid=700,701,702([^,0-9]|$)' || fail_case 36 "the vanished child is still listed as a worker: $out36"
+pass_case 36 "rollback_skips_vanished_worker_children"
+
+# Case 37: rollback_ignores_orphaned_awg_children (non-AWG worker check, exit 6)
+# A child of the terminated AmneziaWG worker can outlive it for a moment and be reparented to the
+# container root. It was in the AmneziaWG worker's tree at SIGTERM (same PID and start time), so it is
+# not a non-AmneziaWG worker.
+printf '61001\n' > "$RB35/plant-orphan"
+rc=0
+out37=$(run_rb35 '61002 61003' 2>&1) || rc=$?
+rm -f "$RB35/plant-orphan"
+[ "$rc" -eq 0 ] || fail_case 37 "rollback exited $rc when an AmneziaWG worker child outlived the worker: $out37"
+printf '%s\n' "$out37" | grep -Fq 'ROLLBACK_OK userspace=active amneziawg_ko=unloaded' || fail_case 37 "no ROLLBACK_OK after an AmneziaWG worker child outlived the worker: $out37"
+printf '%s\n' "$out37" | grep -Eq 'gkos_pid=700,701,702([^,0-9]|$)' || fail_case 37 "the orphaned AmneziaWG child is listed as a worker: $out37"
+pass_case 37 "rollback_ignores_orphaned_awg_children"
+
+# Case 38: rollback_checks_after_awg_worker_exit (non-AWG worker check timing)
+# The AmneziaWG worker closes its userspace interfaces after its kernel link is gone, so it can still be
+# running after the module is unloaded. The checks wait until it has exited; the wait is bounded by
+# AWG_ROLLBACK_WAIT_SEC and ends with a warning.
+printf 'sleep 1; echo worker_exit >> "%s/order.log"\n' "$RB35" > "$RB35/on-exit"
+rm -f "$RB35/order.log"
+rc=0
+out38=$(run_rb35 '61001 61002 61003' 2>&1) || rc=$?
+[ "$rc" -eq 0 ] || fail_case 38 "rollback exited $rc with a slow AmneziaWG worker exit: $out38"
+[ "$(head -n 1 "$RB35/order.log" 2>/dev/null)" = worker_exit ] || fail_case 38 "the checks ran before the terminated AmneziaWG worker exited: $(tr '\n' ' ' 2>/dev/null < "$RB35/order.log")"
+if printf '%s\n' "$out38" | grep -Fq 'still exiting'; then
+	fail_case 38 "warned about an AmneziaWG worker that exited within the wait: $out38"
+fi
+printf 'sleep 6\n' > "$RB35/on-exit"
+rc=0
+out38=$(run_rb35 '61001 61002 61003' 2>&1) || rc=$?
+rm -f "$RB35/on-exit" "$RB35/order.log"
+[ "$rc" -eq 0 ] || fail_case 38 "rollback exited $rc when the AmneziaWG worker did not exit within the wait: $out38"
+printf '%s\n' "$out38" | grep -Fq 'still exiting' || fail_case 38 "no warning when the AmneziaWG worker did not exit within the wait: $out38"
+pass_case 38 "rollback_checks_after_awg_worker_exit"
 
 GKOS_POST_SHA=$(sha256sum "$TROOT/gkos-sbin/gkos-node" "$TROOT/var-lib-gkos/armed")
 [ "$GKOS_PRE_SHA" = "$GKOS_POST_SHA" ] || fail_case 27 "gkos canary files changed!"
