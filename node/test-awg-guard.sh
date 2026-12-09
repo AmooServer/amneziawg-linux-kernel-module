@@ -71,6 +71,7 @@ cleanup() {
 	if [ -n "${MOCK_GKOS_PID:-}" ]; then kill -9 "$MOCK_GKOS_PID" >/dev/null 2>&1 || true; fi
 	if [ -n "${MOCK_DECOY_PID:-}" ]; then kill -9 "$MOCK_DECOY_PID" >/dev/null 2>&1 || true; fi
 	if [ -n "${RB31_AWG_PID:-}" ]; then kill -9 "$RB31_AWG_PID" >/dev/null 2>&1 || true; fi
+	if [ -n "${RB35_AWG_PID:-}" ]; then kill -9 "$RB35_AWG_PID" >/dev/null 2>&1 || true; fi
 	rm -rf "$TROOT"
 }
 trap cleanup EXIT
@@ -1260,6 +1261,92 @@ grep -Fq 'guard_stop_refused state=running rescan_attempt=2 scan_complete=1' "$M
 rm -rf "$MROOT/sys-awg"
 rm -f "$MROOT/state/armed" "$RM34_COUNT"
 pass_case 34 "guard_stop_rescans_before_each_rmmod_attempt"
+
+# Case 35: rollback_ignores_awg_worker_descendants (non-AWG worker check, exit 6)
+# The AmneziaWG worker's own children (hev-socks5-tunnel: _PG_CORE_WORKER=1, no _PG_CORE_BACKEND) come
+# back with new PIDs when the rollback restarts that worker. They are not non-AmneziaWG workers and must
+# not trip the exit-6 check; a real non-AmneziaWG worker (and its children) still must.
+RB35="$MROOT/rb35"
+mkdir -p "$RB35/bin"
+fake35() {
+	# <pid> <ppid> <comm> <environ format> <starttime>
+	mkdir -p "$RB35/proc/$1"
+	printf 'PPid:\t%s\n' "$2" > "$RB35/proc/$1/status"
+	# shellcheck disable=SC2059
+	printf "$4" > "$RB35/proc/$1/environ"
+	printf '%s (%s) S %s 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %s 0\n' "$1" "$3" "$2" "$5" > "$RB35/proc/$1/stat"
+}
+cat > "$RB35/bin/ip" <<EOF_RB35IP
+#!/usr/bin/env bash
+st=\$(cat "$RB35/link-state" 2>/dev/null || true)
+case "\$*" in
+	"-o link show type amneziawg")
+		[ "\$st" = amneziawg ] && echo "21: awgrb35: <POINTOPOINT,UP>"
+		;;
+	"-d link show dev awgrb35")
+		if [ "\$st" = tun ]; then
+			echo "21: awgrb35: <POINTOPOINT,UP> mtu 1420"
+			echo "    link/none  promiscuity 0"
+			echo "    tun type tun pi off alias gk:awgrb35"
+		fi
+		;;
+esac
+exit 0
+EOF_RB35IP
+cat > "$RB35/bin/node" <<EOF_RB35N
+#!/usr/bin/env bash
+if [ "\${1:-}" = stop ]; then rm -rf "$RB35/sys"; fi
+exit 0
+EOF_RB35N
+chmod 0755 "$RB35/bin/ip" "$RB35/bin/node"
+# run_rb35 <pids that come back with new PIDs when the AmneziaWG worker is terminated>
+run_rb35() {
+	local renamed="$1"
+	rm -rf "$RB35/proc" "$RB35/sys" "$RB35/netns"
+	mkdir -p "$RB35/proc" "$RB35/netns" "$RB35/sys/parameters"
+	printf '0\n' > "$RB35/sys/refcnt"
+	printf 'Y\n' > "$RB35/sys/parameters/enabled"
+	printf 'amneziawg\n' > "$RB35/link-state"
+	fake35 500 1 node '' 1000
+	# A process that exits between the glob and the read leaves a status path that no longer opens.
+	# It must not cut the pid:ppid map short (awk aborts on an input file it cannot open); 4999 sorts
+	# before the container root 500 in glob order.
+	mkdir -p "$RB35/proc/4999"
+	ln -s "$RB35/gone-4999" "$RB35/proc/4999/status"
+	(
+		trap 'for c in '"$renamed"'; do mv "'"$RB35"'/proc/$c" "'"$RB35"'/proc/$((c + 1000))"; done; printf "tun\n" > "'"$RB35"'/link-state"; exit 0' TERM
+		while :; do sleep 0.1; done
+	) >/dev/null 2>&1 </dev/null &
+	RB35_AWG_PID=$!
+	sleep 0.2
+	fake35 "$RB35_AWG_PID" 500 main '_PG_CORE_WORKER=1\0_PG_CORE_BACKEND=amneziawg\0' 1100
+	local c
+	for c in 61001 61002 61003; do
+		fake35 "$c" "$RB35_AWG_PID" hev-socks5-tunnel '_PG_CORE_WORKER=1\0' 1200
+	done
+	fake35 700 500 main '_PG_CORE_WORKER=1\0' 1300
+	for c in 701 702; do
+		fake35 "$c" 700 hev-socks5-tunnel '_PG_CORE_WORKER=1\0' 1400
+	done
+	env AWG_ALLOW_NONROOT_TEST=1 AWG_NODE_BIN="$RB35/bin/node" AWG_SYS_MODULE_DIR="$RB35/sys" \
+		AWG_PROC_DIR="$RB35/proc" AWG_RUN_NETNS_DIR="$RB35/netns" AWG_CONTAINER_PID=500 \
+		AWG_IP="$RB35/bin/ip" AWG_NSENTER=/bin/false AWG_ROLLBACK_WAIT_SEC=3 AWG_ROLLBACK_TUN_WAIT_SEC=1 \
+		bash "$AWG_ROLLBACK"
+	local rc=$?
+	kill -9 "$RB35_AWG_PID" >/dev/null 2>&1 || true
+	RB35_AWG_PID=""
+	return "$rc"
+}
+rc=0
+out35=$(run_rb35 '61001 61002 61003' 2>&1) || rc=$?
+[ "$rc" -eq 0 ] || fail_case 35 "rollback exited $rc when only the AmneziaWG worker's children came back with new PIDs: $out35"
+printf '%s\n' "$out35" | grep -Fq 'ROLLBACK_OK userspace=active amneziawg_ko=unloaded' || fail_case 35 "no ROLLBACK_OK after the AmneziaWG worker's children were replaced: $out35"
+printf '%s\n' "$out35" | grep -Fq 'gkos_pid=700,701,702' || fail_case 35 "the real non-AmneziaWG worker and its children are not all in the signature: $out35"
+rc=0
+out35=$(run_rb35 '701 702' 2>&1) || rc=$?
+[ "$rc" -eq 6 ] || fail_case 35 "rollback did not exit 6 when a non-AmneziaWG worker's children were replaced (got $rc)"
+printf '%s\n' "$out35" | grep -Fq 'FATAL: non-AWG worker process changed' || fail_case 35 "no FATAL for a replaced non-AmneziaWG worker child: $out35"
+pass_case 35 "rollback_ignores_awg_worker_descendants"
 
 GKOS_POST_SHA=$(sha256sum "$TROOT/gkos-sbin/gkos-node" "$TROOT/var-lib-gkos/armed")
 [ "$GKOS_PRE_SHA" = "$GKOS_POST_SHA" ] || fail_case 27 "gkos canary files changed!"

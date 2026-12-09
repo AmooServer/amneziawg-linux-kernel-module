@@ -193,6 +193,58 @@ pid_starttime() {
 	printf '%s\n' "$rest" | awk '{print ($20 != "" ? $20 : "0")}'
 }
 
+# Print one "pid:ppid" line per process in AWG_PROC_DIR. One awk pass over all status files, not one
+# awk per file (a 1-vCPU host spent tens of seconds on the per-file loop). A process can exit between
+# the glob and the read, and awk (mawk and gawk) aborts on an input file it cannot open, which would cut
+# the map short; so awk reads each file with getline, which returns -1 for that file, and goes on.
+build_parent_map() {
+	local files=("${AWG_PROC_DIR}"/[0-9]*/status)
+	awk 'BEGIN {
+		for (i = 1; i < ARGC; i++) {
+			f = ARGV[i]
+			while ((getline line < f) > 0) {
+				if (line ~ /^PPid:/) {
+					pid = f
+					sub("/status$", "", pid)
+					sub(".*/", "", pid)
+					split(line, a, /[ \t]+/)
+					print pid ":" a[2]
+					break
+				}
+			}
+			close(f)
+		}
+		exit
+	}' "${files[@]}" 2>/dev/null || true
+}
+
+# Print every descendant (children, grandchildren, ...) of the PIDs in $1 (space separated), one per line.
+descendant_pids() {
+	build_parent_map | awk -v roots="$1" '
+		BEGIN {
+			n = split(roots, r, " ")
+			for (i = 1; i <= n; i++) if (r[i] != "") { seen[r[i]] = 1; q[++tail] = r[i] }
+		}
+		{
+			split($0, kv, ":")
+			children[kv[2]] = children[kv[2]] " " kv[1]
+		}
+		END {
+			head = 1
+			while (head <= tail) {
+				cur = q[head++]
+				m = split(children[cur], ch, " ")
+				for (j = 1; j <= m; j++) {
+					if (ch[j] != "" && !(ch[j] in seen)) {
+						seen[ch[j]] = 1
+						q[++tail] = ch[j]
+						print ch[j]
+					}
+				}
+			}
+		}'
+}
+
 # Discover candidate PIDs strictly inside the node container's PID tree (A145-10).
 discover_candidate_pids() {
 	local roots=""
@@ -221,15 +273,8 @@ discover_candidate_pids() {
 
 	if [ -n "$roots" ]; then
 		# BFS walk over PPid relationships inside AWG_PROC_DIR starting from container root PID(s)
-		local st_file pid ppid
-		local parent_map=""
-		for st_file in "${AWG_PROC_DIR}"/[0-9]*/status; do
-			[ -r "$st_file" ] || continue
-			pid="${st_file%/status}"
-			pid="${pid##*/}"
-			ppid=$(awk '/^PPid:/ {print $2; exit}' "$st_file" 2>/dev/null || true)
-			[ -n "$ppid" ] && parent_map="${parent_map}${pid}:${ppid}"$'\n'
-		done
+		local parent_map
+		parent_map=$(build_parent_map)
 		awk -v roots="$roots" '
 			BEGIN {
 				n = split(roots, r, " ")
@@ -302,19 +347,30 @@ is_awg_worker_pid() {
 # Match all non-AmneziaWG core worker PIDs (_PG_CORE_WORKER=1 without _PG_CORE_BACKEND=amneziawg,
 # or legacy/mock _PG_CORE_BACKEND=gamerkhaan|gkos|wireguard|xray) for HOST-R3-03 / SHR-R3-07.
 find_non_awg_worker_pids() {
-	local pid env_file env_lines
+	local pid env_file env_lines awg_pids="" cand_pids="" desc=""
 	for pid in $(discover_candidate_pids); do
 		[ "$pid" = "$$" ] && continue
 		env_file="${AWG_PROC_DIR}/${pid}/environ"
 		[ -r "$env_file" ] || continue
 		env_lines=$(LC_ALL=C tr '\0' '\n' < "$env_file" 2>/dev/null || true)
 		if grep -Fix "_PG_CORE_BACKEND=amneziawg" <<< "$env_lines" >/dev/null; then
+			awg_pids="${awg_pids} ${pid}"
 			continue
 		fi
 		if grep -Fix "_PG_CORE_WORKER=1" <<< "$env_lines" >/dev/null || \
 		   grep -Ei '^_PG_CORE_BACKEND=(gamerkhaan|gkos|wireguard|xray)$' <<< "$env_lines" >/dev/null; then
-			printf '%s\n' "$pid"
+			cand_pids="${cand_pids} ${pid}"
 		fi
+	done
+	[ -n "$cand_pids" ] || return 0
+	# The AmneziaWG worker's own children (hev-socks5-tunnel, ...) carry _PG_CORE_WORKER=1 without a
+	# backend tag. The rollback restarts that worker, so they get new PIDs; they are not non-AWG workers.
+	[ -z "$awg_pids" ] || desc=" $(descendant_pids "$awg_pids" | tr '\n' ' ')"
+	for pid in $cand_pids; do
+		case "$desc" in
+			*" ${pid} "*) continue ;;
+		esac
+		printf '%s\n' "$pid"
 	done | sort -nu | paste -sd ',' -
 }
 
