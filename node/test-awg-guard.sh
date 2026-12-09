@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0
-# K09 Automated 31-Case Host Crash-Guard, Provenance & Zero-gkos-Impact Rollback Suite
+# K09 Automated 34-Case Host Crash-Guard, Provenance & Zero-gkos-Impact Rollback Suite
 # Runs inside an isolated throwaway QEMU VM (/etc/amoopg-throwaway-vm), or in pure
 # zero-host-mutation mock mode when AWG_MOCK_UNIT_ONLY=1.
 # Never touches real /etc/modprobe.d, /lib/modules, gkos, or .env files.
@@ -330,7 +330,7 @@ PY
 fi
 
 # ==============================================================================
-# Pure Isolated Unit / Mock Cases (Cases 14–31; zero real kernel/host mutations!)
+# Pure Isolated Unit / Mock Cases (Cases 14–34; zero real kernel/host mutations!)
 # ==============================================================================
 MROOT="$TROOT/mock"
 mkdir -p "$MROOT"/{bin,opt,state,modprobe.d,systemd,quarantine,boot,lib-modules,fake-proc,fake-netns}
@@ -1164,6 +1164,102 @@ run_rb31 AWG_ROLLBACK_SKIP_GKOS_CHECK=1 >/dev/null 2>&1 || rc=$?
 kill -9 "$RB31_AWG_PID" >/dev/null 2>&1 || true
 RB31_AWG_PID=""
 pass_case 31 "rollback_fails_closed_before_any_change"
+
+# Case 33: guard_identity_rejects_armed_record_without_sha256 (REQA-P3-02, H6)
+# An armed record for the current boot that carries no sha256 value cannot prove which binary is
+# loaded: the loaded-identity check fails and status prints build_match=no. The control, the same
+# setup with the sha256 of the staged .ko in the record, prints build_match=yes. No readelf: only
+# the srcversion and the armed sha256 can tell the builds apart.
+KREL33="7.0.0-44-generic"
+KO33_DIR="$MROOT/opt/modules/${KREL33}"
+mkdir -p "$KO33_DIR" "$MROOT/state" "$MROOT/sys-awg/parameters"
+cp "$FAKE_KO" "$KO33_DIR/amneziawg.ko"
+KO33_SHA=$(sha256sum "$KO33_DIR/amneziawg.ko" | awk '{print $1}')
+printf '%s  amneziawg.ko\n' "$KO33_SHA" > "$KO33_DIR/amneziawg.ko.sha256"
+printf 'Y\n' > "$MROOT/sys-awg/parameters/enabled"
+printf '0\n' > "$MROOT/sys-awg/refcnt"
+printf 'ABCD1234EF5678901234567\n' > "$MROOT/sys-awg/srcversion"
+rm -rf "$MROOT/sys-awg/notes"
+BOOT33=$(tr -d '[:space:]' < "$MROOT/boot_id")
+status_case33() {
+	run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_READELF=/nonexistent/readelf AWG_IP=/bin/true "$AWG_NODE" status 2>/dev/null
+}
+arm_case33() {
+	# $1 is the sha256 line of the armed record; "none" writes no such line.
+	{
+		printf 'boot_id=%s\nkernel=%s\nversion=3.1.20261113-02-amoopg.3\n' "$BOOT33" "$KREL33"
+		[ "$1" = "none" ] || printf '%s\n' "$1"
+		printf 'srcversion=ABCD1234EF5678901234567\nbuild_id=none\narmed_at=2026-01-01T00:00:00Z\n'
+	} > "$MROOT/state/armed"
+}
+arm_case33 "sha256=${KO33_SHA}"
+status_case33 | grep -Fx 'build_match=yes' >/dev/null || fail_case 33 "control: status did not report build_match=yes for an armed record with the staged sha256"
+arm_case33 "sha256="
+status_case33 | grep -Fx 'build_match=no' >/dev/null || fail_case 33 "status did not report build_match=no for an armed record with an empty sha256= value"
+arm_case33 none
+status_case33 | grep -Fx 'build_match=no' >/dev/null || fail_case 33 "status did not report build_match=no for an armed record without a sha256 line"
+arm_case33 "sha256=${KO33_SHA}"
+status_case33 | grep -Fx 'build_match=yes' >/dev/null || fail_case 33 "control: status did not return to build_match=yes once the staged sha256 was back in the record"
+rm -rf "$MROOT/sys-awg"
+rm -f "$MROOT/state/armed"
+pass_case 33 "guard_identity_rejects_armed_record_without_sha256"
+
+# Case 34: guard_stop_rescans_before_each_rmmod_attempt (REQA-P3-02, HOST-R3-06)
+# Outside shutdown guard-stop scans every namespace before EVERY rmmod attempt, not only once at
+# the start. The mock ip shows no link until the first rmmod call has been made; that first rmmod
+# fails and leaves the module loaded, so the link first shows in the rescan before attempt 2.
+# Guard-stop must then not call rmmod again, keep the module loaded and armed, and record the
+# refusal with the attempt number. A second rmmod call would unload the module (mock) and disarm.
+RM34_COUNT="$MROOT/rm34-count"
+RM34_LOG="$MROOT/rm34.log"
+rm -f "$RM34_COUNT" "$MROOT/state/last_event"
+: > "$RM34_LOG"
+MOCK_IP_34="$MROOT/bin/mock-ip-34"
+cat > "$MOCK_IP_34" <<'EOF_IP34'
+#!/usr/bin/env bash
+# A read inside a namespace (through the mock nsenter) never sees a link.
+[ -n "${MOCK_IN_NS:-}" ] && exit 0
+# Host namespace: no link until the first rmmod attempt has been made.
+if [ "$*" = "-o link show type amneziawg" ] && [ -s "${MOCK_RM34_COUNT:-/nonexistent}" ]; then
+	printf '%s\n' '51: awg_late34: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000'
+fi
+exit 0
+EOF_IP34
+chmod 0755 "$MOCK_IP_34"
+MOCK_NSENTER_34="$MROOT/bin/mock-nsenter-34"
+cat > "$MOCK_NSENTER_34" <<'EOF_NS34'
+#!/usr/bin/env bash
+shift
+MOCK_IN_NS=1 exec "$@"
+EOF_NS34
+chmod 0755 "$MOCK_NSENTER_34"
+MOCK_RMMOD_34="$MROOT/bin/mock-rmmod-34"
+cat > "$MOCK_RMMOD_34" <<'EOF_RM34'
+#!/usr/bin/env bash
+n=$(( $(cat "$MOCK_RM34_COUNT" 2>/dev/null || echo 0) + 1 ))
+printf '%d\n' "$n" > "$MOCK_RM34_COUNT"
+printf 'RMMOD %d\n' "$n" >> "$MOCK_RM34_LOG"
+# The first call fails and the module stays loaded; any later call would unload it.
+if [ "$n" -eq 1 ]; then exit 1; fi
+rm -rf "$MOCK_RM34_SYS"
+exit 0
+EOF_RM34
+chmod 0755 "$MOCK_RMMOD_34"
+mkdir -p "$MROOT/sys-awg/parameters" "$MROOT/state"
+printf 'Y\n' > "$MROOT/sys-awg/parameters/enabled"
+printf '0\n' > "$MROOT/sys-awg/refcnt"
+printf '0\n' > "$MROOT/tainted"
+printf 'boot_id=%s\nkernel=7.0.0-44-generic\nversion=3.1.20261113-02-amoopg.3\nsha256=%s\n' "$(tr -d '[:space:]' < "$MROOT/boot_id")" "$(sha256sum "$FAKE_KO" | awk '{print $1}')" > "$MROOT/state/armed"
+rc=0
+run_mock_awg_node env AWG_SKIP_SYSTEMCTL=1 AWG_MOCK_SYSTEM_STATE=running MOCK_RM34_COUNT="$RM34_COUNT" MOCK_RM34_LOG="$RM34_LOG" MOCK_RM34_SYS="$MROOT/sys-awg" AWG_IP="$MOCK_IP_34" AWG_NSENTER="$MOCK_NSENTER_34" AWG_RMMOD="$MOCK_RMMOD_34" "$AWG_NODE" guard-stop >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 0 ] || fail_case 34 "guard-stop did not return 0 when the rescan before attempt 2 found a link (got $rc)"
+[ "$(wc -l < "$RM34_LOG" | tr -d '[:space:]')" = "1" ] || fail_case 34 "rmmod was called $(wc -l < "$RM34_LOG" | tr -d '[:space:]') times, expected exactly once"
+[ -d "$MROOT/sys-awg" ] || fail_case 34 "guard-stop unloaded the module over a link that appeared after the first rmmod attempt"
+[ -f "$MROOT/state/armed" ] || fail_case 34 "guard-stop disarmed over a link that appeared after the first rmmod attempt"
+grep -Fq 'guard_stop_refused state=running rescan_attempt=2 scan_complete=1' "$MROOT/state/last_event" || fail_case 34 "last_event lacks 'guard_stop_refused state=running rescan_attempt=2 scan_complete=1'"
+rm -rf "$MROOT/sys-awg"
+rm -f "$MROOT/state/armed" "$RM34_COUNT"
+pass_case 34 "guard_stop_rescans_before_each_rmmod_attempt"
 
 GKOS_POST_SHA=$(sha256sum "$TROOT/gkos-sbin/gkos-node" "$TROOT/var-lib-gkos/armed")
 [ "$GKOS_PRE_SHA" = "$GKOS_POST_SHA" ] || fail_case 27 "gkos canary files changed!"
