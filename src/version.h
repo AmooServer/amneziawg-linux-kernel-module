@@ -1,3 +1,3 @@
 #ifndef WIREGUARD_VERSION
-#define WIREGUARD_VERSION "3.1.20261113-02-amoopg.2"
+#define WIREGUARD_VERSION "3.1.20261113-02-amoopg.3"
 #endif

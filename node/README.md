@@ -1,6 +1,6 @@
 # AmooPG Host Crash-Guard & Lifecycle Tools (`node/`)
 
-Host-side operational tooling for `amneziawg.ko` (`3.1.20261113-02-amoopg.2`). Manages **only** `amneziawg.ko` staged outside `/lib/modules` under `/opt/amneziawg/modules/<uname-r>/amneziawg.ko`, with zero modifications or interference to `gkos.ko`, `gkos-guard.service`, `wireguard.ko`, or container `.env` files.
+Host-side operational tooling for `amneziawg.ko` (`3.1.20261113-02-amoopg.3`). Manages **only** `amneziawg.ko` staged outside `/lib/modules` under `/opt/amneziawg/modules/<uname-r>/amneziawg.ko`, with zero modifications or interference to `gkos.ko`, `gkos-guard.service`, `wireguard.ko`, or container `.env` files.
 
 ## Install & Upgrade
 

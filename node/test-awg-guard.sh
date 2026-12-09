@@ -364,7 +364,7 @@ while [ $# -gt 0 ]; do
 done
 case "$field" in
 	name) echo "amneziawg" ;;
-	version) echo "${MOCK_MI_VER:-3.1.20261113-02-amoopg.2}" ;;
+	version) echo "${MOCK_MI_VER:-3.1.20261113-02-amoopg.3}" ;;
 	vermagic) echo "${MOCK_MI_VMAGIC:-7.0.0-44-generic SMP preempt mod_unload modversions }" ;;
 	srcversion) echo "${MOCK_MI_SRCVER:-ABCD1234EF5678901234567}" ;;
 	depends) echo "${MOCK_MI_DEPS:-udp_tunnel,ip6_udp_tunnel,libcurve25519}" ;;
