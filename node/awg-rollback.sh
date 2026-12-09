@@ -193,17 +193,29 @@ pid_starttime() {
 	printf '%s\n' "$rest" | awk '{print ($20 != "" ? $20 : "0")}'
 }
 
-# Print one "pid:ppid" line per process in AWG_PROC_DIR with a readable status file. One awk pass over
-# all status files, not one awk per file (a slow host spent tens of seconds on the per-file loop).
+# Print one "pid:ppid" line per process in AWG_PROC_DIR. One awk pass over all status files, not one
+# awk per file (a 1-vCPU host spent tens of seconds on the per-file loop). A process can exit between
+# the glob and the read, and awk (mawk and gawk) aborts on an input file it cannot open, which would cut
+# the map short; so awk reads each file with getline, which returns -1 for that file, and goes on.
 build_parent_map() {
-	local files=()
-	local f
-	for f in "${AWG_PROC_DIR}"/[0-9]*/status; do
-		[ -r "$f" ] && files+=("$f")
-	done
-	[ "${#files[@]}" -gt 0 ] || return 0
-	awk '/^PPid:/ { f = FILENAME; sub("/status$", "", f); sub(".*/", "", f); print f ":" $2; nextfile }' \
-		"${files[@]}" 2>/dev/null || true
+	local files=("${AWG_PROC_DIR}"/[0-9]*/status)
+	awk 'BEGIN {
+		for (i = 1; i < ARGC; i++) {
+			f = ARGV[i]
+			while ((getline line < f) > 0) {
+				if (line ~ /^PPid:/) {
+					pid = f
+					sub("/status$", "", pid)
+					sub(".*/", "", pid)
+					split(line, a, /[ \t]+/)
+					print pid ":" a[2]
+					break
+				}
+			}
+			close(f)
+		}
+		exit
+	}' "${files[@]}" 2>/dev/null || true
 }
 
 # Print every descendant (children, grandchildren, ...) of the PIDs in $1 (space separated), one per line.

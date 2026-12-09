@@ -1308,6 +1308,11 @@ run_rb35() {
 	printf 'Y\n' > "$RB35/sys/parameters/enabled"
 	printf 'amneziawg\n' > "$RB35/link-state"
 	fake35 500 1 node '' 1000
+	# A process that exits between the glob and the read leaves a status path that no longer opens.
+	# It must not cut the pid:ppid map short (awk aborts on an input file it cannot open); 4999 sorts
+	# before the container root 500 in glob order.
+	mkdir -p "$RB35/proc/4999"
+	ln -s "$RB35/gone-4999" "$RB35/proc/4999/status"
 	(
 		trap 'for c in '"$renamed"'; do mv "'"$RB35"'/proc/$c" "'"$RB35"'/proc/$((c + 1000))"; done; printf "tun\n" > "'"$RB35"'/link-state"; exit 0' TERM
 		while :; do sleep 0.1; done
