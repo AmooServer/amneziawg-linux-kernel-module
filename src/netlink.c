@@ -49,6 +49,10 @@ char *bogus_endpoints_prefix6 = bogus_prefix6_buf;
  */
 static DEFINE_SEQLOCK(bogus_prefix_lock);
 
+#ifndef data_race
+#define data_race(expr) (expr) /* kernels before 5.8 */
+#endif
+
 void wg_bogus_prefix_store(char *buf, size_t size, const char *clean)
 {
 	write_seqlock(&bogus_prefix_lock);
@@ -62,8 +66,13 @@ static void bogus_prefix_snapshot(char *v4, size_t v4_size, char *v6, size_t v6_
 
 	do {
 		seq = read_seqbegin(&bogus_prefix_lock);
-		strscpy(v4, bogus_endpoints_prefix, v4_size);
-		strscpy(v6, bogus_endpoints_prefix6, v6_size);
+		/*
+		 * REQA-P3-01: a setter may rewrite the buffers during the copy. read_seqretry()
+		 * throws a torn copy away, so these reads race on purpose; data_race() tells
+		 * KCSAN so.
+		 */
+		(void)data_race(strscpy(v4, bogus_endpoints_prefix, v4_size));
+		(void)data_race(strscpy(v6, bogus_endpoints_prefix6, v6_size));
 	} while (read_seqretry(&bogus_prefix_lock, seq));
 }
 
