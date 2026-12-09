@@ -2,7 +2,7 @@
 #
 # Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
 
-WIREGUARD_VERSION = 3.1.20261113-02-amoopg.1
+WIREGUARD_VERSION = 3.1.20261113-02-amoopg.3
 OMIT_ENDPOINTS ?=
 
 KERNELRELEASE ?= $(shell uname -r)

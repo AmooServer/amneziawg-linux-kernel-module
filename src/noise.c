@@ -18,6 +18,7 @@
 #include <linux/scatterlist.h>
 #include <linux/highmem.h>
 #include <crypto/utils.h>
+#include <linux/ratelimit.h>
 
 /* This implements Noise_IKpsk2:
  *
@@ -33,6 +34,14 @@ static u8 handshake_init_hash[NOISE_HASH_LEN] __ro_after_init;
 static u8 handshake_init_chaining_key[NOISE_HASH_LEN] __ro_after_init;
 static atomic64_t keypair_counter = ATOMIC64_INIT(0);
 
+/*
+ * KSRC-R3-06: unknown-peer events get a budget of their own instead of the kernel-wide
+ * net_ratelimit() one, so a flood of initiations from unknown keys cannot use up the budget
+ * that other networking messages share. RATELIMIT_MSG_ON_RELEASE (set in wg_noise_init())
+ * keeps the periodic "callbacks suppressed" warning out of the kernel log.
+ */
+static DEFINE_RATELIMIT_STATE(wg_peer_unknown_rs, 5 * HZ, 10);
+
 void __init wg_noise_init(void)
 {
 	struct blake2s_ctx blake;
@@ -43,6 +52,7 @@ void __init wg_noise_init(void)
 	blake2s_update(&blake, handshake_init_chaining_key, NOISE_HASH_LEN);
 	blake2s_update(&blake, identifier_name, sizeof(identifier_name));
 	blake2s_final(&blake, handshake_init_hash);
+	ratelimit_set_flags(&wg_peer_unknown_rs, RATELIMIT_MSG_ON_RELEASE);
 }
 
 /* Must hold peer->handshake.static_identity->lock */
@@ -588,7 +598,7 @@ wg_noise_handshake_consume_initiation(struct message_handshake_initiation *src,
 {
 	struct wg_peer *peer = NULL, *ret_peer = NULL;
 	struct noise_handshake *handshake;
-	struct endpoint *endpoint = kzalloc(sizeof(*endpoint), GFP_KERNEL);
+	struct endpoint endpoint;
 	bool replay_attack, flood_attack;
 	u8 key[NOISE_SYMMETRIC_KEY_LEN];
 	u8 chaining_key[NOISE_HASH_LEN];
@@ -619,11 +629,12 @@ wg_noise_handshake_consume_initiation(struct message_handshake_initiation *src,
 	/* Lookup which peer we're actually talking to */
 	peer = wg_pubkey_hashtable_lookup(wg->peer_hashtable, s);
 	if (!peer) {
-		if (unlikely(wg_socket_endpoint_from_skb(endpoint, skb)))
+		if (unlikely(wg_socket_endpoint_from_skb(&endpoint, skb)))
 			goto out;
 
 		net_dbg_skb_ratelimited("%s: unknown peer from %pISpfsc\n", wg->dev->name, skb);
-		wg_genl_mcast_peer_unknown(wg, s, endpoint);
+		if (__ratelimit(&wg_peer_unknown_rs))
+			wg_genl_mcast_peer_unknown(wg, s, &endpoint);
 		goto out;
 	}
 	handshake = &peer->handshake;
@@ -668,8 +679,6 @@ out:
 	memzero_explicit(hash, NOISE_HASH_LEN);
 	memzero_explicit(chaining_key, NOISE_HASH_LEN);
 	up_read(&wg->static_identity.lock);
-
-	kfree(endpoint);
 
 	if (!ret_peer)
 		wg_peer_put(peer);

@@ -27,10 +27,54 @@
 #include <linux/in6.h>
 #include <linux/inetdevice.h>
 #include <linux/byteorder/generic.h>
+#include <linux/seqlock.h>
 
+#define AWG_MAX_ISPEC_LEN 1200
+#define AWG_MAX_ISPEC_PKT_SIZE 1200
+#define AWG_MAX_ISPEC_TOTAL_NLA_LEN 3400
+#define AWG_MAX_PADDING_LEN 1024
+#define AWG_MAX_JMAX 1280
+#define AWG_MAX_JC 128
+
+static char bogus_prefix4_buf[INET_ADDRSTRLEN + 8] = "127.0.0.0/8";
+static char bogus_prefix6_buf[INET6_ADDRSTRLEN + 8] = "ff80::/16";
 int bogus_endpoints = 0;
-char *bogus_endpoints_prefix = "127.0.0.0/8";
-char *bogus_endpoints_prefix6 = "ff80::/16";
+char *bogus_endpoints_prefix = bogus_prefix4_buf;
+char *bogus_endpoints_prefix6 = bogus_prefix6_buf;
+
+/*
+ * KSRC-R3-06: the parameter setters in main.c rewrite these strings while get_peer() may be
+ * parsing them for a dump. Setters write through wg_bogus_prefix_store() under this seqlock;
+ * get_peer() parses copies taken under it.
+ */
+static DEFINE_SEQLOCK(bogus_prefix_lock);
+
+#ifndef data_race
+#define data_race(expr) (expr) /* kernels before 5.8 */
+#endif
+
+void wg_bogus_prefix_store(char *buf, size_t size, const char *clean)
+{
+	write_seqlock(&bogus_prefix_lock);
+	strscpy(buf, clean, size);
+	write_sequnlock(&bogus_prefix_lock);
+}
+
+static void bogus_prefix_snapshot(char *v4, size_t v4_size, char *v6, size_t v6_size)
+{
+	unsigned int seq;
+
+	do {
+		seq = read_seqbegin(&bogus_prefix_lock);
+		/*
+		 * REQA-P3-01: a setter may rewrite the buffers during the copy. read_seqretry()
+		 * throws a torn copy away, so these reads race on purpose; data_race() tells
+		 * KCSAN so.
+		 */
+		(void)data_race(strscpy(v4, bogus_endpoints_prefix, v4_size));
+		(void)data_race(strscpy(v6, bogus_endpoints_prefix6, v6_size));
+	} while (read_seqretry(&bogus_prefix_lock, seq));
+}
 
 static struct genl_family genl_family;
 
@@ -55,11 +99,11 @@ static const struct nla_policy device_policy[WGDEVICE_A_MAX + 1] = {
 	[WGDEVICE_A_PEER]	= { .type = NLA_NESTED },
 	[WGDEVICE_A_S3]		= { .type = NLA_U16 },
 	[WGDEVICE_A_S4]		= { .type = NLA_U16 },
-	[WGDEVICE_A_I1]		= { .type = NLA_NUL_STRING },
-	[WGDEVICE_A_I2]		= { .type = NLA_NUL_STRING },
-	[WGDEVICE_A_I3]		= { .type = NLA_NUL_STRING },
-	[WGDEVICE_A_I4]		= { .type = NLA_NUL_STRING },
-	[WGDEVICE_A_I5]		= { .type = NLA_NUL_STRING },
+	[WGDEVICE_A_I1]		= { .type = NLA_NUL_STRING, .len = AWG_MAX_ISPEC_LEN },
+	[WGDEVICE_A_I2]		= { .type = NLA_NUL_STRING, .len = AWG_MAX_ISPEC_LEN },
+	[WGDEVICE_A_I3]		= { .type = NLA_NUL_STRING, .len = AWG_MAX_ISPEC_LEN },
+	[WGDEVICE_A_I4]		= { .type = NLA_NUL_STRING, .len = AWG_MAX_ISPEC_LEN },
+	[WGDEVICE_A_I5]		= { .type = NLA_NUL_STRING, .len = AWG_MAX_ISPEC_LEN },
 	[WGDEVICE_A_HEADER_PROTECTION_KEY] = NLA_POLICY_EXACT_LEN(HEADER_PROTECTION_KEY_SIZE),
 	[WGDEVICE_A_CONTENT_PADDING_ADDITION] = { .type = NLA_U32 },
 	[WGDEVICE_A_REKEY_AFTER_TIME] = { .type = NLA_U32 },
@@ -141,6 +185,7 @@ struct dump_ctx {
 	struct wg_peer *next_peer;
 	u64 allowedips_seq;
 	struct allowedips_node *next_allowedip;
+	bool device_sent;
 };
 
 #define DUMP_CTX(cb) ((struct dump_ctx *)(cb)->args)
@@ -203,6 +248,8 @@ static inline int generate_ipv4_address_with_prefix(const struct ipv4_prefix *pr
 
 	if (prefix->prefix_len == 32) {
 		suffix_mask = 0;
+	} else if (prefix->prefix_len <= 0) {
+		suffix_mask = ~0U;
 	} else {
 		suffix_mask = (1U << (32 - prefix->prefix_len)) - 1;
 	}
@@ -283,20 +330,28 @@ get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 	struct allowedips_node *allowedips_node = ctx->next_allowedip;
 	struct ipv4_prefix prefix;
 	struct ipv6_prefix prefix6;
-	bool fail;
+	char prefix4_str[INET_ADDRSTRLEN + 8];
+	char prefix6_str[INET6_ADDRSTRLEN + 8];
+	bool bogus, fail;
 	int ret;
 
 	if (!peer_nest)
 		return -EMSGSIZE;
 
-	if (bogus_endpoints) {
-		ret = parse_ipv4_prefix(bogus_endpoints_prefix, &prefix);
+	/*
+	 * KSRC-R3-06: read the switch once, so the endpoint code below never uses a prefix this
+	 * call did not parse, and parse a consistent copy of both prefixes.
+	 */
+	bogus = READ_ONCE(bogus_endpoints);
+	if (bogus) {
+		bogus_prefix_snapshot(prefix4_str, sizeof(prefix4_str), prefix6_str, sizeof(prefix6_str));
+		ret = parse_ipv4_prefix(prefix4_str, &prefix);
 		if (ret < 0)
-			return ret;
+			goto err;
 
-		ret = parse_ipv6_prefix(bogus_endpoints_prefix6, &prefix6);
+		ret = parse_ipv6_prefix(prefix6_str, &prefix6);
 		if (ret < 0)
-			return ret;
+			goto err;
 	}
 
 	fail = nla_put_u32(skb, WGPEER_A_FLAGS, WGPEER_F_HAS_ADVANCED_SECURITY);
@@ -336,27 +391,30 @@ get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 			goto err;
 
 #ifndef OMIT_ENDPOINTS
+		fail = false;
 		read_lock_bh(&peer->endpoint_lock);
 		if (peer->endpoint.addr.sa_family == AF_INET) {
 			struct sockaddr_in addr4 = peer->endpoint.addr4;
 
-			if (bogus_endpoints) {
+			if (bogus) {
 				ret = generate_ipv4_address_with_prefix(&prefix, &addr4.sin_addr.s_addr);
 				if (ret < 0)
-					goto err;
+					fail = true;
 			}
 
-			fail = nla_put(skb, WGPEER_A_ENDPOINT, sizeof(addr4), &addr4);
+			if (!fail)
+				fail = nla_put(skb, WGPEER_A_ENDPOINT, sizeof(addr4), &addr4) != 0;
 		} else if (peer->endpoint.addr.sa_family == AF_INET6) {
 			struct sockaddr_in6 addr6 = peer->endpoint.addr6;
 
-			if (bogus_endpoints) {
+			if (bogus) {
 				ret = generate_ipv6_address_with_prefix(&prefix6, addr6.sin6_addr.s6_addr);
 				if (ret < 0)
-					goto err;
+					fail = true;
 			}
 
-			fail = nla_put(skb, WGPEER_A_ENDPOINT, sizeof(addr6), &addr6);
+			if (!fail)
+				fail = nla_put(skb, WGPEER_A_ENDPOINT, sizeof(addr6), &addr6) != 0;
 		}
 		read_unlock_bh(&peer->endpoint_lock);
 		if (fail)
@@ -405,6 +463,7 @@ static int wg_get_device_start(struct netlink_callback *cb)
 {
 	struct wg_device *wg;
 
+	BUILD_BUG_ON(sizeof(struct dump_ctx) > sizeof(cb->args));
 	wg = lookup_interface(genl_info_dump(cb)->attrs, cb->skb);
 	if (IS_ERR(wg))
 		return PTR_ERR(wg);
@@ -414,18 +473,25 @@ static int wg_get_device_start(struct netlink_callback *cb)
 
 static int wg_get_device_dump(struct sk_buff *skb, struct netlink_callback *cb)
 {
-	struct wg_peer *peer, *next_peer_cursor;
+	struct wg_peer *peer, *next_peer_cursor, *prev_next_peer;
 	struct dump_ctx *ctx = DUMP_CTX(cb);
 	struct wg_device *wg = ctx->wg;
+	struct allowedips_node *prev_next_allowedip;
+	u64 prev_allowedips_seq;
 	struct nlattr *peers_nest;
 	int ret = -EMSGSIZE;
 	bool done = true;
+	bool was_device_sent;
 	void *hdr;
 	u8 buf[HEADER_PROTECTION_KEY_SIZE];
 
 	rtnl_lock();
 	mutex_lock(&wg->device_update_lock);
 	cb->seq = wg->device_update_gen;
+	prev_next_peer = ctx->next_peer;
+	prev_next_allowedip = ctx->next_allowedip;
+	prev_allowedips_seq = ctx->allowedips_seq;
+	was_device_sent = ctx->device_sent;
 	next_peer_cursor = ctx->next_peer;
 
 	hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid, cb->nlh->nlmsg_seq,
@@ -434,7 +500,7 @@ static int wg_get_device_dump(struct sk_buff *skb, struct netlink_callback *cb)
 		goto out;
 	genl_dump_check_consistent(cb, hdr);
 
-	if (!ctx->next_peer) {
+	if (!was_device_sent) {
 		if (nla_put_u16(skb, WGDEVICE_A_LISTEN_PORT,
 				wg->incoming_port) ||
 		    nla_put_u32(skb, WGDEVICE_A_FWMARK, wg->fwmark) ||
@@ -444,33 +510,33 @@ static int wg_get_device_dump(struct sk_buff *skb, struct netlink_callback *cb)
 		    nla_put_u16(skb, WGDEVICE_A_JMIN, wg->jmin) ||
 		    nla_put_u16(skb, WGDEVICE_A_JMAX, wg->jmax) ||
 		    nla_put_u16(skb, WGDEVICE_A_S1, wg->init_padding) ||
-		    nla_put_u16(skb, WGDEVICE_A_S2,wg->resp_padding) ||
-			nla_put_u16(skb, WGDEVICE_A_S3, wg->cookie_padding) ||
-			nla_put_u16(skb, WGDEVICE_A_S4, wg->transport_padding) ||
+		    nla_put_u16(skb, WGDEVICE_A_S2, wg->resp_padding) ||
+		    nla_put_u16(skb, WGDEVICE_A_S3, wg->cookie_padding) ||
+		    nla_put_u16(skb, WGDEVICE_A_S4, wg->transport_padding) ||
 		    nla_put(skb, WGDEVICE_A_H1, sizeof(u64), &wg->init_header) ||
-			nla_put(skb, WGDEVICE_A_H2, sizeof(u64), &wg->resp_header) ||
-			nla_put(skb, WGDEVICE_A_H3, sizeof(u64), &wg->cookie_header) ||
-			nla_put(skb, WGDEVICE_A_H4, sizeof(u64), &wg->transport_header) ||
-			nla_put_u32(skb, WGDEVICE_A_CONTENT_PADDING_ADDITION, wg->content_padding_addition) ||
-			nla_put_u32(skb, WGDEVICE_A_REKEY_AFTER_TIME, wg->rekey_after_time) ||
-			nla_put_u32(skb, WGDEVICE_A_REKEY_TIMEOUT, wg->rekey_timeout) ||
-			nla_put_u32(skb, WGDEVICE_A_REJECT_AFTER_TIME, wg->reject_after_time) ||
-			nla_put_u32(skb, WGDEVICE_A_KEEPALIVE_TIMEOUT, wg->keepalive_timeout) ||
-			nla_put_u32(skb, WGDEVICE_A_MAX_HANDSHAKE_ATTEMPTS, wg->max_handshake_attempts) ||
-			nla_put_u8(skb, WGDEVICE_A_RANDOM_TRAILERS, wg->random_trailers) ||
-			nla_put_u8(skb, WGDEVICE_A_DISABLE_COOKIES, wg->disable_cookies))
+		    nla_put(skb, WGDEVICE_A_H2, sizeof(u64), &wg->resp_header) ||
+		    nla_put(skb, WGDEVICE_A_H3, sizeof(u64), &wg->cookie_header) ||
+		    nla_put(skb, WGDEVICE_A_H4, sizeof(u64), &wg->transport_header) ||
+		    nla_put_u32(skb, WGDEVICE_A_CONTENT_PADDING_ADDITION, wg->content_padding_addition) ||
+		    nla_put_u32(skb, WGDEVICE_A_REKEY_AFTER_TIME, wg->rekey_after_time) ||
+		    nla_put_u32(skb, WGDEVICE_A_REKEY_TIMEOUT, wg->rekey_timeout) ||
+		    nla_put_u32(skb, WGDEVICE_A_REJECT_AFTER_TIME, wg->reject_after_time) ||
+		    nla_put_u32(skb, WGDEVICE_A_KEEPALIVE_TIMEOUT, wg->keepalive_timeout) ||
+		    nla_put_u32(skb, WGDEVICE_A_MAX_HANDSHAKE_ATTEMPTS, wg->max_handshake_attempts) ||
+		    nla_put_u8(skb, WGDEVICE_A_RANDOM_TRAILERS, wg->random_trailers) ||
+		    nla_put_u8(skb, WGDEVICE_A_DISABLE_COOKIES, wg->disable_cookies))
 			goto out;
 
 		if ((wg->ispecs[0].desc &&
-				nla_put_string(skb, WGDEVICE_A_I1, wg->ispecs[0].desc)) ||
-			(wg->ispecs[1].desc &&
-				nla_put_string(skb, WGDEVICE_A_I2, wg->ispecs[1].desc)) ||
-			(wg->ispecs[2].desc &&
-				nla_put_string(skb, WGDEVICE_A_I3, wg->ispecs[2].desc)) ||
-			(wg->ispecs[3].desc &&
-				nla_put_string(skb, WGDEVICE_A_I4, wg->ispecs[3].desc)) ||
-			(wg->ispecs[4].desc &&
-				nla_put_string(skb, WGDEVICE_A_I5, wg->ispecs[4].desc)))
+		     nla_put_string(skb, WGDEVICE_A_I1, wg->ispecs[0].desc)) ||
+		    (wg->ispecs[1].desc &&
+		     nla_put_string(skb, WGDEVICE_A_I2, wg->ispecs[1].desc)) ||
+		    (wg->ispecs[2].desc &&
+		     nla_put_string(skb, WGDEVICE_A_I3, wg->ispecs[2].desc)) ||
+		    (wg->ispecs[3].desc &&
+		     nla_put_string(skb, WGDEVICE_A_I4, wg->ispecs[3].desc)) ||
+		    (wg->ispecs[4].desc &&
+		     nla_put_string(skb, WGDEVICE_A_I5, wg->ispecs[4].desc)))
 			goto out;
 
 		if (awg_header_protection_get_key(&wg->header_protection, buf)) {
@@ -519,25 +585,39 @@ static int wg_get_device_dump(struct sk_buff *skb, struct netlink_callback *cb)
 		}
 		next_peer_cursor = peer;
 	}
-	nla_nest_end(skb, peers_nest);
+	if (!done && next_peer_cursor == prev_next_peer &&
+	    ctx->next_allowedip == prev_next_allowedip) {
+		nla_nest_cancel(skb, peers_nest);
+		if (was_device_sent) {
+			ret = -EMSGSIZE;
+			goto out;
+		}
+	} else {
+		nla_nest_end(skb, peers_nest);
+	}
 
 out:
-	if (!ret && !done && next_peer_cursor)
+	if (ret) {
+		ctx->next_allowedip = prev_next_allowedip;
+		ctx->allowedips_seq = prev_allowedips_seq;
+		ctx->device_sent = was_device_sent;
+		mutex_unlock(&wg->device_update_lock);
+		rtnl_unlock();
+		if (hdr)
+			genlmsg_cancel(skb, hdr);
+		return ret;
+	}
+	ctx->device_sent = true;
+	if (!done && next_peer_cursor)
 		wg_peer_get(next_peer_cursor);
 	wg_peer_put(ctx->next_peer);
+	ctx->next_peer = done ? NULL : next_peer_cursor;
 	mutex_unlock(&wg->device_update_lock);
 	rtnl_unlock();
 
-	if (ret) {
-		genlmsg_cancel(skb, hdr);
-		return ret;
-	}
 	genlmsg_end(skb, hdr);
-	if (done) {
-		ctx->next_peer = NULL;
+	if (done)
 		return 0;
-	}
-	ctx->next_peer = next_peer_cursor;
 	return skb->len;
 
 	/* At this point, we can't really deal ourselves with safely zeroing out
@@ -746,12 +826,19 @@ out:
 
 static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 {
+	static const int ispec_attrs[5] = {
+		WGDEVICE_A_I1, WGDEVICE_A_I2, WGDEVICE_A_I3,
+		WGDEVICE_A_I4, WGDEVICE_A_I5
+	};
 	struct wg_device *wg = lookup_interface(info->attrs, skb);
 	u32_range_t init_header, resp_header, cookie_header, transport_header;
+	struct jp_spec tmp_ispecs[5] = {};
+	bool has_ispec[5] = {};
+	struct awg_hp_key *new_hp_key = NULL;
 	u16 new_jc, new_jmin, new_jmax;
 	u16 new_s1, new_s2, new_s3, new_s4;
 	u32 flags = 0;
-	int ret;
+	int ret, i;
 	bool has_protection;
 
 	if (IS_ERR(wg)) {
@@ -794,9 +881,10 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 		nla_get_u16(info->attrs[WGDEVICE_A_JMIN]) : READ_ONCE(wg->jmin);
 	new_jmax = info->attrs[WGDEVICE_A_JMAX] ?
 		nla_get_u16(info->attrs[WGDEVICE_A_JMAX]) : READ_ONCE(wg->jmax);
-	if (new_jmin > new_jmax) {
-		net_dbg_ratelimited("%s: JMIN (%u) must not exceed JMAX (%u)\n",
-				    wg->dev->name, new_jmin, new_jmax);
+	if (new_jc > AWG_MAX_JC || new_jmax > AWG_MAX_JMAX ||
+	    new_jmin > new_jmax) {
+		net_dbg_ratelimited("%s: invalid junk bounds (jc=%u jmin=%u jmax=%u)\n",
+				    wg->dev->name, new_jc, new_jmin, new_jmax);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -809,6 +897,13 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 		nla_get_u16(info->attrs[WGDEVICE_A_S3]) : READ_ONCE(wg->cookie_padding);
 	new_s4 = info->attrs[WGDEVICE_A_S4] ?
 		nla_get_u16(info->attrs[WGDEVICE_A_S4]) : READ_ONCE(wg->transport_padding);
+	if (new_s1 > AWG_MAX_PADDING_LEN || new_s2 > AWG_MAX_PADDING_LEN ||
+	    new_s3 > AWG_MAX_PADDING_LEN || new_s4 > AWG_MAX_PADDING_LEN) {
+		net_dbg_ratelimited("%s: S1-S4 must not exceed %d\n",
+				    wg->dev->name, AWG_MAX_PADDING_LEN);
+		ret = -EINVAL;
+		goto out;
+	}
 
 	if (has_protection &&
 	    (new_s1 < HEADER_PROTECTION_NONCE_SIZE ||
@@ -871,6 +966,92 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 		goto out;
 	}
 
+	if (info->attrs[WGDEVICE_A_REJECT_AFTER_TIME] ||
+	    info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT] ||
+	    info->attrs[WGDEVICE_A_REKEY_TIMEOUT]) {
+		u16_range_t new_rekey_to = info->attrs[WGDEVICE_A_REKEY_TIMEOUT] ?
+			nla_get_u32(info->attrs[WGDEVICE_A_REKEY_TIMEOUT]) :
+			READ_ONCE(wg->rekey_timeout);
+		u16_range_t new_reject = info->attrs[WGDEVICE_A_REJECT_AFTER_TIME] ?
+			nla_get_u32(info->attrs[WGDEVICE_A_REJECT_AFTER_TIME]) :
+			READ_ONCE(wg->reject_after_time);
+		u16_range_t new_keepalive = info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT] ?
+			nla_get_u32(info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT]) :
+			READ_ONCE(wg->keepalive_timeout);
+		u32 eff_reject_lo = !u16_range_is_zero(new_reject) ?
+			u16_range_lo(new_reject) : REJECT_AFTER_TIME;
+		u32 eff_keep_hi = !u16_range_is_zero(new_keepalive) ?
+			u16_range_hi(new_keepalive) : KEEPALIVE_TIMEOUT;
+		u32 eff_rekey_hi = !u16_range_is_zero(new_rekey_to) ?
+			u16_range_hi(new_rekey_to) : REKEY_TIMEOUT;
+
+		if (eff_reject_lo <= eff_keep_hi + eff_rekey_hi) {
+			net_dbg_ratelimited(
+				"%s: reject_after_time (%u) must exceed keepalive_timeout + rekey_timeout (%u)\n",
+				wg->dev->name, eff_reject_lo,
+				eff_keep_hi + eff_rekey_hi);
+			ret = -EINVAL;
+			goto out;
+		}
+	}
+
+	{
+		size_t total_ispec_nla = 0;
+
+		for (i = 0; i < ARRAY_SIZE(ispec_attrs); ++i) {
+			const char *eff_desc;
+
+			if (info->attrs[ispec_attrs[i]]) {
+				const char *istr = nla_data(info->attrs[ispec_attrs[i]]);
+
+				if (strnlen(istr, AWG_MAX_ISPEC_LEN + 1) > AWG_MAX_ISPEC_LEN) {
+					ret = -EINVAL;
+					goto out;
+				}
+				ret = jp_spec_build(&tmp_ispecs[i], istr);
+				if (ret) {
+					net_dbg_ratelimited("%s: I%d-packet invalid format\n",
+							    wg->dev->name, i + 1);
+					goto out;
+				}
+				if (tmp_ispecs[i].pkt_size > AWG_MAX_ISPEC_PKT_SIZE) {
+					net_dbg_ratelimited(
+						"%s: I%d-packet expanded size (%d) exceeds %d\n",
+						wg->dev->name, i + 1,
+						tmp_ispecs[i].pkt_size,
+						AWG_MAX_ISPEC_PKT_SIZE);
+					ret = -EINVAL;
+					goto out;
+				}
+				has_ispec[i] = true;
+				eff_desc = tmp_ispecs[i].desc;
+			} else {
+				eff_desc = wg->ispecs[i].desc;
+			}
+
+			if (eff_desc)
+				total_ispec_nla += nla_total_size(strlen(eff_desc) + 1);
+		}
+
+		if (total_ispec_nla > AWG_MAX_ISPEC_TOTAL_NLA_LEN) {
+			net_dbg_ratelimited(
+				"%s: total I1-I5 netlink attribute size (%zu) exceeds %d\n",
+				wg->dev->name, total_ispec_nla,
+				AWG_MAX_ISPEC_TOTAL_NLA_LEN);
+			ret = -EINVAL;
+			goto out;
+		}
+	}
+
+	if (info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY] && has_protection) {
+		new_hp_key = awg_header_protection_alloc_key(
+			nla_data(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]));
+		if (!new_hp_key) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+
 	++wg->device_update_gen;
 
 	if (info->attrs[WGDEVICE_A_LISTEN_PORT]) {
@@ -888,50 +1069,15 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 			wg_socket_clear_peer_endpoint_src(peer);
 	}
 
-	if (info->attrs[WGDEVICE_A_I1]) {
-		ret = jp_spec_setup(&wg->ispecs[0], nla_data(info->attrs[WGDEVICE_A_I1]));
-		if (ret) {
-			net_dbg_ratelimited("%s: I1-packet invalid format\n", wg->dev->name);
-			goto out;
-		}
-	}
-
-	if (info->attrs[WGDEVICE_A_I2]) {
-		ret = jp_spec_setup(&wg->ispecs[1], nla_data(info->attrs[WGDEVICE_A_I2]));
-		if (ret) {
-			net_dbg_ratelimited("%s: I2-packet invalid format\n", wg->dev->name);
-			goto out;
-		}
-	}
-
-	if (info->attrs[WGDEVICE_A_I3]) {
-		ret = jp_spec_setup(&wg->ispecs[2], nla_data(info->attrs[WGDEVICE_A_I3]));
-		if (ret) {
-			net_dbg_ratelimited("%s: I3-packet invalid format\n", wg->dev->name);
-			goto out;
-		}
-	}
-
-	if (info->attrs[WGDEVICE_A_I4]) {
-		ret = jp_spec_setup(&wg->ispecs[3], nla_data(info->attrs[WGDEVICE_A_I4]));
-		if (ret) {
-			net_dbg_ratelimited("%s: I4-packet invalid format\n", wg->dev->name);
-			goto out;
-		}
-	}
-
-	if (info->attrs[WGDEVICE_A_I5]) {
-		ret = jp_spec_setup(&wg->ispecs[4], nla_data(info->attrs[WGDEVICE_A_I5]));
-		if (ret) {
-			net_dbg_ratelimited("%s: I5-packet invalid format\n", wg->dev->name);
-			goto out;
-		}
+	for (i = 0; i < ARRAY_SIZE(ispec_attrs); ++i) {
+		if (has_ispec[i])
+			jp_spec_commit(&wg->ispecs[i], &tmp_ispecs[i]);
 	}
 
 	/* When clearing header protection, disable has_protection BEFORE lowering S1..S4 < 12. */
 	if (info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY] && !has_protection)
-		awg_header_protection_set_key(&wg->header_protection,
-			nla_data(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]));
+		awg_header_protection_clear(&wg->header_protection,
+					    &wg->device_update_lock);
 
 	if (info->attrs[WGDEVICE_A_JC])
 		WRITE_ONCE(wg->jc, new_jc);
@@ -953,9 +1099,12 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 	}
 
 	/* When enabling/rotating header protection, S1..S4 >= 12 are already committed above. */
-	if (info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY] && has_protection)
-		awg_header_protection_set_key(&wg->header_protection,
-			nla_data(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]));
+	if (new_hp_key) {
+		awg_header_protection_replace_key(&wg->header_protection,
+						  new_hp_key,
+						  &wg->device_update_lock);
+		new_hp_key = NULL;
+	}
 
 	if (info->attrs[WGDEVICE_A_H1])
 		WRITE_ONCE(wg->init_header, init_header);
@@ -1053,6 +1202,9 @@ skip_set_private_key:
 	ret = 0;
 
 out:
+	for (i = 0; i < ARRAY_SIZE(tmp_ispecs); ++i)
+		jp_spec_release_uncommitted(&tmp_ispecs[i]);
+	awg_header_protection_free_key(new_hp_key);
 	mutex_unlock(&wg->device_update_lock);
 	rtnl_unlock();
 	dev_put(wg->dev);
@@ -1095,7 +1247,8 @@ struct genl_ops genl_ops[] = {
 
 static const struct genl_multicast_group wg_genl_mcgrps[] = {
 	{
-		.name = WG_MULTICAST_GROUP_AUTH
+		.name = WG_MULTICAST_GROUP_AUTH,
+		.flags = GENL_MCAST_CAP_NET_ADMIN
 	}
 };
 

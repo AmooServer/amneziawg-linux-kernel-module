@@ -113,6 +113,7 @@ static int prepare_skb_header(struct sk_buff *skb, struct wg_device *wg)
 	u32 type;
 	u16 padding;
 	bool protected = false;
+	int ret = -EINVAL;
 
 	if (unlikely(!wg_check_packet_protocol(skb) ||
 		     skb_transport_header(skb) < skb->head ||
@@ -148,7 +149,7 @@ static int prepare_skb_header(struct sk_buff *skb, struct wg_device *wg)
 	if (READ_ONCE(wg->header_protection.has_protection)) {
 		ptr = skb_header_pointer(skb, 0, sizeof(buf), buf);
 		if (!ptr)
-			return -EINVAL;
+			goto out;
 
 		protected = awg_header_protection_init(&state, wg, ptr);
 		if (protected) {
@@ -159,26 +160,35 @@ static int prepare_skb_header(struct sk_buff *skb, struct wg_device *wg)
 
 	header_len = awg_determine_type_and_padding(skb, wg, protected, hash, &padding, &type);
 	if (unlikely(!header_len))
-		return -EINVAL;
+		goto out;
 
 	if (type != MESSAGE_DATA && unlikely(pskb_trim(skb, padding + header_len)))
-		return -EINVAL;
+		goto out;
 
 	PACKET_CB(skb)->type = type;
 	PACKET_CB(skb)->padding = padding;
 
 	__skb_push(skb, data_offset);
 	if (unlikely(!pskb_may_pull(skb, data_offset + padding + header_len)))
-		return -EINVAL;
+		goto out;
 	__skb_pull(skb, data_offset + padding);
 
 	if (protected && padding >= HEADER_PROTECTION_NONCE_SIZE) {
-		if (unlikely(skb_ensure_writable(skb, header_len)))
-			return -ENOMEM;
+		if (unlikely(skb_ensure_writable(skb, header_len))) {
+			ret = -ENOMEM;
+			goto out;
+		}
 		chacha20_crypt(&state, skb->data, skb->data, header_len);
 	}
 
-	return 0;
+	ret = 0;
+out:
+	if (protected) {
+		memzero_explicit(&state, sizeof(state));
+		memzero_explicit(hash, sizeof(hash));
+		memzero_explicit(buf, sizeof(buf));
+	}
+	return ret;
 }
 
 static void wg_receive_handshake_packet(struct wg_device *wg,
@@ -578,9 +588,31 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 			goto next;
 
 
-		udp_window = PACKET_CB(skb)->padding + MESSAGE_MINIMUM_LENGTH + skb->len;
-		if (READ_ONCE(peer->udp_window) < udp_window)
-			WRITE_ONCE(peer->udp_window, udp_window);
+		{
+			u32 max_win = (u32)READ_ONCE(peer->device->transport_padding) +
+				      MESSAGE_MINIMUM_LENGTH +
+				      READ_ONCE(peer->device->dev->mtu);
+			u32 cur_win = READ_ONCE(peer->udp_window);
+
+			udp_window = min_t(u32,
+					   (u32)PACKET_CB(skb)->padding +
+					   MESSAGE_MINIMUM_LENGTH + skb->len,
+					   max_win);
+			if (cur_win < udp_window) {
+				WRITE_ONCE(peer->udp_window, udp_window);
+			} else if (cur_win > max_win) {
+				WRITE_ONCE(peer->udp_window,
+					   max_t(u32, max_win, DEFAULT_UDP_WINDOW));
+			} else if (cur_win > udp_window &&
+				   cur_win > DEFAULT_UDP_WINDOW) {
+				u32 step = max_t(u32, (cur_win - udp_window) >> 4, 1U);
+				u32 floor_win = max_t(u32, udp_window, DEFAULT_UDP_WINDOW);
+
+				WRITE_ONCE(peer->udp_window,
+					   cur_win - step > floor_win ?
+					   cur_win - step : floor_win);
+			}
+		}
 
 		wg_reset_packet(skb, false);
 		wg_packet_consume_data_done(peer, skb, &endpoint);

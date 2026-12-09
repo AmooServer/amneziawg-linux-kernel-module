@@ -179,13 +179,35 @@ void wg_peer_remove_all(struct wg_device *wg)
 	/* Avoid having to traverse individually for each one. */
 	wg_allowedips_free(&wg->peer_allowedips, &wg->device_update_lock);
 
+	if (list_empty(&wg->peer_list))
+		return;
+
 	list_for_each_entry_safe(peer, temp, &wg->peer_list, peer_list) {
 		peer_make_dead(peer);
 		list_add_tail(&peer->peer_list, &dead_peers);
 	}
 	synchronize_net();
-	list_for_each_entry_safe(peer, temp, &dead_peers, peer_list)
-		peer_remove_after_dead(peer);
+
+	list_for_each_entry(peer, &dead_peers, peer_list) {
+		WARN_ON(!peer->is_dead);
+		wg_noise_keypairs_clear(&peer->keypairs);
+		wg_timers_stop(peer);
+	}
+
+	flush_workqueue(wg->packet_crypt_wq);
+	flush_workqueue(wg->packet_crypt_wq);
+
+	list_for_each_entry(peer, &dead_peers, peer_list) {
+		napi_disable(&peer->napi);
+		__netif_napi_del(&peer->napi);
+	}
+	synchronize_net();
+	flush_workqueue(wg->handshake_send_wq);
+
+	list_for_each_entry_safe(peer, temp, &dead_peers, peer_list) {
+		--wg->num_peers;
+		wg_peer_put(peer);
+	}
 }
 
 static void rcu_release(struct rcu_head *rcu)

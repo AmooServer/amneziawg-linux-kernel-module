@@ -1,383 +1,433 @@
+// SPDX-License-Identifier: GPL-2.0
 #include "junk.h"
 #include "messages.h"
 #include "peer.h"
 
+#include <linux/ctype.h>
+#include <linux/hex.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/random.h>
 #include <linux/slab.h>
 #include <linux/string.h>
-#include <linux/random.h>
-#include <linux/ktime.h>
 
 #define JP_MAX_PACKET_SIZE 65535
 
-static int parse_b_tag(char* val, struct list_head* head) {
-    int err;
-    int i;
-    int len;
-    u8* pkt;
-    struct jp_tag* tag;
-
-    if (!val || strncmp(val, "0x", 2))
-        return -EINVAL;
-    val += 2;
-
-    len = strlen(val);
-    if (len == 0 || len % 2 != 0)
-        return -EINVAL;
-    len /= 2;
-
-    pkt = kmalloc(len, GFP_KERNEL);
-    if (!pkt)
-        return -ENOMEM;
-
-    for (i = len - 1; i >= 0; --i) {
-        err = kstrtou8(val + i * 2, 16, pkt + i);
-        if (err) {
-            err = -EINVAL;
-            goto error;
-        }
-
-        val[i * 2] = '\0';
-    }
-
-    tag = kzalloc(sizeof(*tag), GFP_KERNEL);
-    if (!tag) {
-        err = -ENOMEM;
-        goto error;
-    }
-
-    tag->pkt = pkt;
-    tag->pkt_size = len;
-
-    list_add(&tag->head, head);
-    return 0;
-
-error:
-    kfree(pkt);
-    return err;
+static bool is_ascii_ws(char c)
+{
+	return c == ' ' || c == '\t' || c == '\n' ||
+	       c == '\r' || c == '\v' || c == '\f';
 }
 
-static void pkt_counter_modifier(char* buf, int len, struct wg_peer *peer) {
-    int val = atomic_read(&peer->jp_packet_counter);
-    val = htonl(val);
-    memcpy(buf, &val, sizeof(val));
+static int parse_b_tag(const char *val, struct list_head *head)
+{
+	struct jp_tag *tag;
+	size_t slen, len, i;
+	u8 *pkt;
+
+	if (!val)
+		return -EINVAL;
+
+	if (val[0] == '0' && val[1] == 'x')
+		val += 2;
+
+	slen = strlen(val);
+	if (slen == 0 || (slen & 1) != 0)
+		return -EINVAL;
+
+	len = slen / 2;
+	if (len > JP_MAX_PACKET_SIZE)
+		return -EINVAL;
+
+	pkt = kmalloc(len, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+
+	for (i = 0; i < len; ++i) {
+		int hi = hex_to_bin(val[i * 2]);
+		int lo = hex_to_bin(val[i * 2 + 1]);
+
+		if (hi < 0 || lo < 0) {
+			kfree(pkt);
+			return -EINVAL;
+		}
+		pkt[i] = (u8)((hi << 4) | lo);
+	}
+
+	tag = kzalloc(sizeof(*tag), GFP_KERNEL);
+	if (!tag) {
+		kfree(pkt);
+		return -ENOMEM;
+	}
+
+	tag->pkt = pkt;
+	tag->pkt_size = (int)len;
+
+	list_add(&tag->head, head);
+	return 0;
 }
 
-static int parse_c_tag(char* val, struct list_head* head) {
-    struct jp_tag* tag;
+static void pkt_counter_modifier(char *buf, int len, struct wg_peer *peer)
+{
+	int val = atomic_read(&peer->jp_packet_counter);
 
-    if (val)
-        return -EINVAL;
-
-    tag = kzalloc(sizeof(*tag), GFP_KERNEL);
-    if (!tag)
-        return -ENOMEM;
-
-    tag->pkt_size = sizeof(u32);
-    tag->func = pkt_counter_modifier;
-
-    list_add(&tag->head, head);
-    return 0;
+	val = htonl(val);
+	memcpy(buf, &val, sizeof(val));
 }
 
-static void unix_time_modifier(char* buf, int len, struct wg_peer *peer) {
-    u32 time = (u32)ktime_get_real_seconds();
-    time = htonl(time);
-    memcpy(buf, &time, sizeof(time));
+static int parse_c_tag(const char *val, struct list_head *head)
+{
+	struct jp_tag *tag;
+
+	if (val)
+		return -EINVAL;
+
+	tag = kzalloc(sizeof(*tag), GFP_KERNEL);
+	if (!tag)
+		return -ENOMEM;
+
+	tag->pkt_size = sizeof(u32);
+	tag->func = pkt_counter_modifier;
+
+	list_add(&tag->head, head);
+	return 0;
 }
 
-static int parse_t_tag(char* val, struct list_head* head) {
-    struct jp_tag* tag;
+static void unix_time_modifier(char *buf, int len, struct wg_peer *peer)
+{
+	u32 time = (u32)ktime_get_real_seconds();
 
-    if (val)
-        return -EINVAL;
-
-    tag = kzalloc(sizeof(*tag), GFP_KERNEL);
-    if (!tag)
-        return -ENOMEM;
-
-    tag->pkt_size = sizeof(u32);
-    tag->func = unix_time_modifier;
-
-    list_add(&tag->head, head);
-    return 0;
+	time = htonl(time);
+	memcpy(buf, &time, sizeof(time));
 }
 
-static void random_byte_modifier(char* buf, int len, struct wg_peer *peer) {
-    get_random_bytes(buf, len);
+static int parse_t_tag(const char *val, struct list_head *head)
+{
+	struct jp_tag *tag;
+
+	if (val)
+		return -EINVAL;
+
+	tag = kzalloc(sizeof(*tag), GFP_KERNEL);
+	if (!tag)
+		return -ENOMEM;
+
+	tag->pkt_size = sizeof(u32);
+	tag->func = unix_time_modifier;
+
+	list_add(&tag->head, head);
+	return 0;
 }
 
-static int parse_r_tag(char* val, struct list_head* head) {
-    struct jp_tag* tag;
-    int len;
-
-    if (!val || 0 > kstrtoint(val, 10, &len) || len < 0)
-        return -EINVAL;
-
-    tag = kzalloc(sizeof(*tag), GFP_KERNEL);
-    if (!tag)
-        return -ENOMEM;
-
-    tag->pkt_size = len;
-    tag->func = random_byte_modifier;
-
-    list_add(&tag->head, head);
-    return 0;
+static void random_byte_modifier(char *buf, int len, struct wg_peer *peer)
+{
+	get_random_bytes(buf, len);
 }
 
 #define ALPHABET_LEN 26
 #define LETTER_LEN (ALPHABET_LEN * 2)
 
-static void random_char_modifier(char* buf, int len, struct wg_peer *peer) {
-    int i;
-    u32 byte;
+static void random_char_modifier(char *buf, int len, struct wg_peer *peer)
+{
+	int i;
+	u32 byte;
 
-    for (i = 0; i < len; ++i) {
-        byte = get_random_u32() % LETTER_LEN;
-        buf[i] = (byte < ALPHABET_LEN) ? 'a' + byte : 'A' + byte - ALPHABET_LEN;
-    }
-}
-
-static int parse_rc_tag(char* val, struct list_head* head) {
-    struct jp_tag* tag;
-    int len;
-
-    if (!val || 0 > kstrtoint(val, 10, &len) || len < 0)
-        return -EINVAL;
-
-    tag = kzalloc(sizeof(*tag), GFP_KERNEL);
-    if (!tag)
-        return -ENOMEM;
-
-    tag->pkt_size = len;
-    tag->func = random_char_modifier;
-
-    list_add(&tag->head, head);
-    return 0;
+	for (i = 0; i < len; ++i) {
+		byte = get_random_u32() % LETTER_LEN;
+		buf[i] = (byte < ALPHABET_LEN) ? 'a' + byte : 'A' + byte - ALPHABET_LEN;
+	}
 }
 
 #define DIGIT_LEN 10
 
-static void random_digit_modifier(char* buf, int len, struct wg_peer *peer) {
-    int i;
+static void random_digit_modifier(char *buf, int len, struct wg_peer *peer)
+{
+	int i;
 
-    for (i = 0; i < len; ++i)
-        buf[i] = '0' + get_random_u32() % DIGIT_LEN;
+	for (i = 0; i < len; ++i)
+		buf[i] = '0' + get_random_u32() % DIGIT_LEN;
 }
 
-static int parse_rd_tag(char* val, struct list_head* head) {
-    struct jp_tag* tag;
-    int len;
+static int parse_len_tag(const char *val, jp_modifier_func func,
+			 struct list_head *head)
+{
+	struct jp_tag *tag;
+	int len;
 
-    if (!val || 0 > kstrtoint(val, 10, &len) || len < 0)
-        return -EINVAL;
+	if (!val || kstrtoint(val, 10, &len) < 0 ||
+	    len < 0 || len > JP_MAX_PACKET_SIZE)
+		return -EINVAL;
 
-    tag = kzalloc(sizeof(*tag), GFP_KERNEL);
-    if (!tag)
-        return -ENOMEM;
+	tag = kzalloc(sizeof(*tag), GFP_KERNEL);
+	if (!tag)
+		return -ENOMEM;
 
-    tag->pkt_size = len;
-    tag->func = random_digit_modifier;
+	tag->pkt_size = len;
+	tag->func = len > 0 ? func : NULL;
 
-    list_add(&tag->head, head);
-    return 0;
+	list_add(&tag->head, head);
+	return 0;
 }
 
-int jp_parse_tags(char* str, struct list_head* head) {
-    int err = 0;
-    char* key;
-    char* val;
+int jp_parse_tags(char *str, struct list_head *head)
+{
+	char *p = str;
+	int err;
 
-    while (true)
-    {
-        strsep(&str, "<");
-        val = strsep(&str, ">");
-        if (!val)
-            break;
+	if (!p)
+		return -EINVAL;
 
-        key = strsep(&val, " ");
+	while (*p) {
+		char *start = strchr(p, '<');
+		char *end, *cur;
+		char *tokens[3] = { NULL, NULL, NULL };
+		int ntoks = 0;
 
-        if (!strcmp(key, "b")) {
-            err = parse_b_tag(val, head);
-            if (err)
-                return err;
-        }
-        else if (!strcmp(key, "c")) {
-            err = parse_c_tag(val, head);
-            if (err)
-                return err;
-        }
-        else if (!strcmp(key, "t")) {
-            err = parse_t_tag(val, head);
-            if (err)
-                return err;
-        }
-        else if (!strcmp(key, "r")) {
-            err = parse_r_tag(val, head);
-            if (err)
-                return err;
-        }
-        else if (!strcmp(key, "rc")) {
-            err = parse_rc_tag(val, head);
-            if (err)
-                return err;
-        }
-        else if (!strcmp(key, "rd")) {
-            err = parse_rd_tag(val, head);
-            if (err)
-                return err;
-        }
-        else
-            return -EINVAL;
-    }
+		if (!start)
+			break;
 
-    return 0;
+		end = strchr(start + 1, '>');
+		if (!end)
+			return -EINVAL;
+
+		*end = '\0';
+		cur = start + 1;
+		while (*cur) {
+			while (*cur && is_ascii_ws(*cur))
+				++cur;
+			if (!*cur)
+				break;
+			if (ntoks >= 2)
+				return -EINVAL;
+			tokens[ntoks++] = cur;
+			while (*cur && !is_ascii_ws(*cur)) {
+				if (*cur == '<')
+					return -EINVAL;
+				++cur;
+			}
+			if (*cur) {
+				*cur = '\0';
+				++cur;
+			}
+		}
+
+		if (ntoks == 0)
+			return -EINVAL;
+
+		if (!strcmp(tokens[0], "b")) {
+			err = parse_b_tag(tokens[1], head);
+		} else if (!strcmp(tokens[0], "c")) {
+			err = parse_c_tag(tokens[1], head);
+		} else if (!strcmp(tokens[0], "t")) {
+			err = parse_t_tag(tokens[1], head);
+		} else if (!strcmp(tokens[0], "r")) {
+			err = parse_len_tag(tokens[1], random_byte_modifier, head);
+		} else if (!strcmp(tokens[0], "rc")) {
+			err = parse_len_tag(tokens[1], random_char_modifier, head);
+		} else if (!strcmp(tokens[0], "rd")) {
+			err = parse_len_tag(tokens[1], random_digit_modifier, head);
+		} else {
+			return -EINVAL;
+		}
+		if (err)
+			return err;
+
+		p = end + 1;
+	}
+
+	return 0;
 }
 
-void jp_tag_free(struct jp_tag* tag) {
-    kfree(tag->pkt);
+void jp_tag_free(struct jp_tag *tag)
+{
+	kfree(tag->pkt);
 }
 
-void jp_spec_free(struct jp_spec *spec) {
-    char *old_desc;
-    u8 *old_pkt;
-    struct jp_modifier *old_mods;
-
-    mutex_lock(&spec->lock);
-    old_desc = spec->desc;
-    old_pkt = spec->pkt;
-    old_mods = spec->mods;
-    spec->desc = NULL;
-    spec->pkt = NULL;
-    spec->mods = NULL;
-    WRITE_ONCE(spec->pkt_size, 0);
-    spec->mods_size = 0;
-    mutex_unlock(&spec->lock);
-
-    kfree(old_desc);
-    kfree(old_pkt);
-    kfree(old_mods);
+void jp_spec_release_uncommitted(struct jp_spec *spec)
+{
+	kfree(spec->desc);
+	kfree(spec->pkt);
+	kfree(spec->mods);
+	spec->desc = NULL;
+	spec->pkt = NULL;
+	spec->mods = NULL;
+	spec->pkt_size = 0;
+	spec->mods_size = 0;
 }
 
-int jp_spec_setup(struct jp_spec *spec, const char *str) {
-    int err = 0;
-    int pkt_size = 0, mods_size = 0;
-    int built_pkt = 0, built_mods = 0;
-    struct jp_tag *tag, *tmp;
-    struct jp_modifier *new_mods = NULL, *old_mods;
-    char *buf = NULL, *new_desc = NULL, *old_desc;
-    u8 *new_pkt = NULL, *old_pkt;
-    LIST_HEAD(head);
+void jp_spec_free(struct jp_spec *spec)
+{
+	char *old_desc;
+	u8 *old_pkt;
+	struct jp_modifier *old_mods;
 
-    if (str == NULL)
-        return 0;
+	mutex_lock(&spec->lock);
+	old_desc = spec->desc;
+	old_pkt = spec->pkt;
+	old_mods = spec->mods;
+	spec->desc = NULL;
+	spec->pkt = NULL;
+	spec->mods = NULL;
+	WRITE_ONCE(spec->pkt_size, 0);
+	spec->mods_size = 0;
+	mutex_unlock(&spec->lock);
 
-    if (str[0] == '\0') {
-        jp_spec_free(spec);
-        return 0;
-    }
+	kfree(old_desc);
+	kfree(old_pkt);
+	kfree(old_mods);
+}
 
-    new_desc = kstrdup(str, GFP_KERNEL);
-    if (!new_desc) {
-        err = -ENOMEM;
-        goto out_tmp;
-    }
+int jp_spec_build(struct jp_spec *out, const char *str)
+{
+	int err = 0;
+	int pkt_size = 0, mods_size = 0;
+	int built_pkt = 0, built_mods = 0;
+	struct jp_tag *tag, *tmp;
+	struct jp_modifier *new_mods = NULL;
+	char *buf = NULL, *new_desc = NULL;
+	u8 *new_pkt = NULL;
+	LIST_HEAD(head);
 
-    buf = kstrdup(new_desc, GFP_KERNEL);
-    if (!buf) {
-        err = -ENOMEM;
-        goto out_tmp;
-    }
+	memset(out, 0, sizeof(*out));
+	if (!str || str[0] == '\0')
+		return 0;
 
-    err = jp_parse_tags(buf, &head);
-    if (err)
-        goto out_tmp;
+	new_desc = kstrdup(str, GFP_KERNEL);
+	if (!new_desc) {
+		err = -ENOMEM;
+		goto out_tmp;
+	}
 
-    list_for_each_entry(tag, &head, head) {
-        if (tag->pkt_size < 0 ||
-            tag->pkt_size > JP_MAX_PACKET_SIZE - pkt_size) {
-            err = -EINVAL;
-            goto out_tmp;
-        }
-        pkt_size += tag->pkt_size;
+	buf = kstrdup(new_desc, GFP_KERNEL);
+	if (!buf) {
+		err = -ENOMEM;
+		goto out_tmp;
+	}
 
-        if (tag->func)
-            ++mods_size;
-    }
+	err = jp_parse_tags(buf, &head);
+	if (err)
+		goto out_tmp;
 
-    if (pkt_size <= 0) {
-        err = -EINVAL;
-        goto out_tmp;
-    }
+	list_for_each_entry(tag, &head, head) {
+		if (tag->pkt_size < 0 ||
+		    tag->pkt_size > JP_MAX_PACKET_SIZE - pkt_size) {
+			err = -EINVAL;
+			goto out_tmp;
+		}
+		pkt_size += tag->pkt_size;
 
-    new_pkt = kzalloc(pkt_size, GFP_KERNEL);
-    if (!new_pkt) {
-        err = -ENOMEM;
-        goto out_tmp;
-    }
+		if (tag->func)
+			++mods_size;
+	}
 
-    if (mods_size > 0) {
-        new_mods = kcalloc(mods_size, sizeof(*new_mods), GFP_KERNEL);
-        if (!new_mods) {
-            err = -ENOMEM;
-            goto out_tmp;
-        }
-    }
+	if (pkt_size <= 0) {
+		err = -EINVAL;
+		goto out_tmp;
+	}
 
-    list_for_each_entry_reverse(tag, &head, head) {
-        if (tag->pkt)
-            memcpy(new_pkt + built_pkt, tag->pkt, tag->pkt_size);
+	new_pkt = kzalloc(pkt_size, GFP_KERNEL);
+	if (!new_pkt) {
+		err = -ENOMEM;
+		goto out_tmp;
+	}
 
-        if (tag->func) {
-            new_mods[built_mods].func = tag->func;
-            new_mods[built_mods].buf = (char *)(new_pkt + built_pkt);
-            new_mods[built_mods].buf_len = tag->pkt_size;
-            ++built_mods;
-        }
+	if (mods_size > 0) {
+		new_mods = kcalloc(mods_size, sizeof(*new_mods), GFP_KERNEL);
+		if (!new_mods) {
+			err = -ENOMEM;
+			goto out_tmp;
+		}
+	}
 
-        built_pkt += tag->pkt_size;
-    }
+	list_for_each_entry_reverse(tag, &head, head) {
+		if (tag->pkt && tag->pkt_size > 0)
+			memcpy(new_pkt + built_pkt, tag->pkt, tag->pkt_size);
 
-    mutex_lock(&spec->lock);
-    old_desc = spec->desc;
-    old_pkt = spec->pkt;
-    old_mods = spec->mods;
-    spec->desc = new_desc;
-    spec->pkt = new_pkt;
-    spec->mods = new_mods;
-    spec->mods_size = built_mods;
-    WRITE_ONCE(spec->pkt_size, built_pkt);
-    mutex_unlock(&spec->lock);
+		if (tag->func) {
+			new_mods[built_mods].func = tag->func;
+			new_mods[built_mods].buf = (char *)(new_pkt + built_pkt);
+			new_mods[built_mods].buf_len = tag->pkt_size;
+			++built_mods;
+		}
 
-    new_desc = NULL;
-    new_pkt = NULL;
-    new_mods = NULL;
+		built_pkt += tag->pkt_size;
+	}
 
-    kfree(old_desc);
-    kfree(old_pkt);
-    kfree(old_mods);
+	out->desc = new_desc;
+	out->pkt = new_pkt;
+	out->mods = new_mods;
+	out->pkt_size = built_pkt;
+	out->mods_size = built_mods;
+	new_desc = NULL;
+	new_pkt = NULL;
+	new_mods = NULL;
 
 out_tmp:
-    list_for_each_entry_safe(tag, tmp, &head, head) {
-        jp_tag_free(tag);
-        list_del(&tag->head);
-        kfree(tag);
-    }
+	list_for_each_entry_safe(tag, tmp, &head, head) {
+		jp_tag_free(tag);
+		list_del(&tag->head);
+		kfree(tag);
+	}
 
-    kfree(buf);
-    kfree(new_desc);
-    kfree(new_pkt);
-    kfree(new_mods);
-    return err;
+	kfree(buf);
+	kfree(new_desc);
+	kfree(new_pkt);
+	kfree(new_mods);
+	return err;
 }
 
-void jp_spec_applymods(struct jp_spec* spec, struct wg_peer* peer) {
-    int i;
-    struct jp_modifier* mod;
+void jp_spec_commit(struct jp_spec *dst, struct jp_spec *built)
+{
+	char *old_desc;
+	u8 *old_pkt;
+	struct jp_modifier *old_mods;
 
-    for (i = 0; i < spec->mods_size; i++) {
-        mod = &spec->mods[i];
-        if(mod->func)
-            mod->func(mod->buf, mod->buf_len, peer);
-    }
+	mutex_lock(&dst->lock);
+	old_desc = dst->desc;
+	old_pkt = dst->pkt;
+	old_mods = dst->mods;
+	dst->desc = built->desc;
+	dst->pkt = built->pkt;
+	dst->mods = built->mods;
+	dst->mods_size = built->mods_size;
+	WRITE_ONCE(dst->pkt_size, built->pkt_size);
+	mutex_unlock(&dst->lock);
+
+	built->desc = NULL;
+	built->pkt = NULL;
+	built->mods = NULL;
+	built->pkt_size = 0;
+	built->mods_size = 0;
+
+	kfree(old_desc);
+	kfree(old_pkt);
+	kfree(old_mods);
+}
+
+int jp_spec_setup(struct jp_spec *spec, const char *str)
+{
+	struct jp_spec built;
+	int err;
+
+	if (!str)
+		return 0;
+
+	err = jp_spec_build(&built, str);
+	if (err)
+		return err;
+
+	jp_spec_commit(spec, &built);
+	return 0;
+}
+
+void jp_spec_applymods(struct jp_spec *spec, struct wg_peer *peer)
+{
+	int i;
+	struct jp_modifier *mod;
+
+	for (i = 0; i < spec->mods_size; i++) {
+		mod = &spec->mods[i];
+		if (mod->func)
+			mod->func(mod->buf, mod->buf_len, peer);
+	}
 }

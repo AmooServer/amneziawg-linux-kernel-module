@@ -274,7 +274,9 @@ static void wg_destruct(struct net_device *dev)
 	wg_packet_queue_free(&wg->handshake_queue, true);
 	wg_packet_queue_free(&wg->decrypt_queue, false);
 	wg_packet_queue_free(&wg->encrypt_queue, false);
-	rcu_barrier(); /* Wait for all the peers to be actually freed. */
+	awg_header_protection_clear(&wg->header_protection,
+				    &wg->device_update_lock);
+	rcu_barrier(); /* Wait for all the peers and HP keys to be actually freed. */
 	wg_ratelimiter_uninit();
 	memzero_explicit(&wg->static_identity, sizeof(wg->static_identity));
 #ifdef COMPAT_CANNOT_USE_PCPU_STAT_TYPE
@@ -354,7 +356,6 @@ static int wg_newlink(struct net_device *dev,
 
 	rcu_assign_pointer(wg->creating_net, link_net);
 	init_rwsem(&wg->static_identity.lock);
-	init_rwsem(&wg->header_protection.lock);
 	mutex_init(&wg->socket_update_lock);
 	mutex_init(&wg->device_update_lock);
 	for (i = 0; i < ARRAY_SIZE(wg->ispecs); ++i)
