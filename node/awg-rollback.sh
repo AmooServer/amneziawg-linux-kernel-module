@@ -193,6 +193,31 @@ pid_starttime() {
 	printf '%s\n' "$rest" | awk '{print ($20 != "" ? $20 : "0")}'
 }
 
+# True while <pid> is still the process that started at <starttime>: not exited, not a zombie, and
+# its PID not reused.
+pid_alive_since() {
+	kill -0 "$1" 2>/dev/null || return 1
+	local line rest
+	line=$(cat "${AWG_PROC_DIR}/${1}/stat" 2>/dev/null) || return 1
+	rest="${line##*) }"
+	case "${rest%% *}" in
+		Z|X|x) return 1 ;;
+	esac
+	[ "$(printf '%s\n' "$rest" | awk '{print $20}')" = "$2" ]
+}
+
+# True when <pid>, at its current start time, was in an AmneziaWG worker tree that step 2 terminated.
+in_termed_tree() {
+	case " ${AWG_TERMED_TREE:-} " in
+		*" ${1}:"*) ;;
+		*) return 1 ;;
+	esac
+	case " ${AWG_TERMED_TREE} " in
+		*" ${1}:$(pid_starttime "$1") "*) return 0 ;;
+	esac
+	return 1
+}
+
 # Print one "pid:ppid" line per process in AWG_PROC_DIR. One awk pass over all status files, not one
 # awk per file (a 1-vCPU host spent tens of seconds on the per-file loop). A process can exit between
 # the glob and the read, and awk (mawk and gawk) aborts on an input file it cannot open, which would cut
@@ -359,6 +384,8 @@ find_non_awg_worker_pids() {
 		fi
 		if grep -Fix "_PG_CORE_WORKER=1" <<< "$env_lines" >/dev/null || \
 		   grep -Ei '^_PG_CORE_BACKEND=(gamerkhaan|gkos|wireguard|xray)$' <<< "$env_lines" >/dev/null; then
+			# A process that has exited since the scan (no stat any more) is not a changed worker.
+			[ -r "${AWG_PROC_DIR}/${pid}/stat" ] || continue
 			cand_pids="${cand_pids} ${pid}"
 		fi
 	done
@@ -370,6 +397,11 @@ find_non_awg_worker_pids() {
 		case "$desc" in
 			*" ${pid} "*) continue ;;
 		esac
+		# In a terminated AmneziaWG worker's tree at SIGTERM (same PID and start time), even if
+		# reparented since.
+		if in_termed_tree "$pid"; then
+			continue
+		fi
 		printf '%s\n' "$pid"
 	done | sort -nu | paste -sd ',' -
 }
@@ -384,6 +416,8 @@ find_non_awg_worker_signatures() {
 	for pid in $pids; do
 		[ -n "$pid" ] || continue
 		st=$(pid_starttime "$pid")
+		# Start time 0: the process exited after the PID list was taken; leave it out.
+		[ "$st" != "0" ] || continue
 		out="${out:+${out},}${pid}:${st}"
 	done
 	IFS="$old_ifs"
@@ -406,6 +440,9 @@ check_tun_with_gk_alias() {
 }
 
 SCAN_OK=1
+# pid:starttime of every process in the AmneziaWG worker trees that step 2 terminates (internal; never
+# read from the environment).
+AWG_TERMED_TREE=""
 GKOS_BEFORE=$(count_links_all_netns gkos) || SCAN_OK=0
 NON_AWG_PID_BEFORE=$(find_non_awg_worker_pids)
 NON_AWG_SIG_BEFORE=$(find_non_awg_worker_signatures)
@@ -456,6 +493,13 @@ if [ -n "$AWG_PIDS" ]; then
 	IFS=','
 	for pid in $AWG_PIDS; do
 		if [ -n "$pid" ] && is_awg_worker_pid "$pid"; then
+			# Record the worker and its children (pid:starttime) before the signal: step 4b waits for
+			# them to exit, and step 5 never counts them as non-AWG workers, not even one that
+			# outlives the worker and is reparented.
+			for p in "$pid" $(descendant_pids "$pid" | paste -sd ',' -); do
+				st=$(pid_starttime "$p")
+				[ "$st" = "0" ] || AWG_TERMED_TREE="${AWG_TERMED_TREE} ${p}:${st}"
+			done
 			kill -TERM "$pid" 2>/dev/null || true
 		fi
 	done
@@ -492,6 +536,29 @@ fi
 if [ -d "$AWG_SYS_MODULE_DIR" ]; then
 	echo "FATAL: amneziawg.ko still loaded at ${AWG_SYS_MODULE_DIR}. Next step: check 'dmesg | tail -n 50' and 'awg-node status'." >&2
 	exit 4
+fi
+
+# 4b. Wait until every process recorded in step 2 has exited (a zombie counts as exited), bounded like
+#     step 3. The AmneziaWG worker closes its userspace interfaces after its kernel link is gone, and
+#     its children exit with it; a step 5 signature taken meanwhile caught an exiting child.
+pending="${AWG_TERMED_TREE:-}"
+wait_ticks=0
+while :; do
+	still=""
+	for ent in $pending; do
+		if pid_alive_since "${ent%%:*}" "${ent#*:}"; then
+			still="${still} ${ent}"
+		fi
+	done
+	pending="$still"
+	if [ -z "$pending" ] || [ "$wait_ticks" -ge "$max_ticks" ]; then
+		break
+	fi
+	sleep 0.2
+	wait_ticks=$(( wait_ticks + 1 ))
+done
+if [ -n "$pending" ]; then
+	echo "WARN: AmneziaWG process(es) still exiting after ${AWG_ROLLBACK_WAIT_SEC}s (pid:starttime${pending}); they stay out of the worker check" >&2
 fi
 
 # 5. Assert zero non-AWG (gkos/WireGuard/Xray) worker disruption (HOST-12 / HOST-R3-03: PID + starttime)
