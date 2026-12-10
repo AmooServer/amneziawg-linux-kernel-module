@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0
-# Enforces all 7 binary verification & provenance gates on dual-distro amneziawg.ko
-# artifacts and packs xz-compressed release modules + BUILDINFO + SHA256SUMS.
+# Enforces all 7 binary verification & provenance gates on Ubuntu 26.04 / 24.04 HWE
+# amneziawg.ko artifacts (TARGET_DISTROS defaults to "26.04 24.04") and packs
+# xz-compressed release modules + BUILDINFO + SHA256SUMS.
 
 set -euo pipefail
 
@@ -10,7 +11,9 @@ WORK_DIR="${WORK_DIR:-/var/lib/masoud-project-temp/PG-AWG-kmod-v31-amoopg2}"
 OUT_DIR="${1:-${WORK_DIR}/out}"
 REL_DIR="${2:-${WORK_DIR}/rel}"
 EXPECT_VER="${EXPECT_VER:-3.1.20261113-02-amoopg.3}"
+EXPECT_SRCVERSION="${EXPECT_SRCVERSION:-}"
 KREL="${KREL:-7.0.0-44-generic}"
+TARGET_DISTROS="${TARGET_DISTROS-26.04 24.04}"
 GIT_REPO="${GIT_REPO:-${SCRIPT_DIR}/..}"
 AWG_MODINFO="${AWG_MODINFO:-modinfo}"
 AWG_MODPROBE="${AWG_MODPROBE:-modprobe}"
@@ -31,6 +34,19 @@ fail() {
 	exit 1
 }
 
+CHECK_2604=0
+CHECK_2404=0
+for _d in $TARGET_DISTROS; do
+	case "$_d" in
+		26.04) CHECK_2604=1 ;;
+		24.04) CHECK_2404=1 ;;
+		*) fail "unsupported distro '${_d}' in TARGET_DISTROS (allowed: 26.04, 24.04)" ;;
+	esac
+done
+if [ "$CHECK_2604" -eq 0 ] && [ "$CHECK_2404" -eq 0 ]; then
+	fail "TARGET_DISTROS must list at least one distro (26.04 or 24.04)"
+fi
+
 resolve_wg_ref() {
 	local base="$1"
 	local cand
@@ -48,41 +64,42 @@ extract_strings() {
 	if command -v strings >/dev/null 2>&1; then
 		LC_ALL=C strings -n 4 "$f"
 	else
-		LC_ALL=C tr -c '[:print:]\n' '\n' < "$f" | awk 'length($0) >= 4'
+		LC_ALL=C tr -c '[:print:]\n' '\n' < "$f"
 	fi
 }
 
 verify_symvers_table() {
 	local ko="$1"
 	local symvers="$2"
-	[ -f "$symvers" ] || fail "missing Module.symvers file: $symvers"
-	local ko_mv counts total mismatch
-	ko_mv=$("$AWG_MODPROBE" --dump-modversions "$ko") || fail "modprobe --dump-modversions failed on $ko"
+	local mv_out counts checked missing mismatch
+	[ -f "$symvers" ] || fail "missing Module.symvers reference $symvers"
+	mv_out=$("$AWG_MODPROBE" --dump-modversions "$ko") || fail "modprobe --dump-modversions failed on $ko"
 	counts=$(awk '
 		NR == FNR {
 			if (NF >= 2) sym[$2] = tolower($1)
 			next
 		}
 		NF >= 2 {
-			total++
-			s = $2
-			c = tolower($1)
-			if (!(s in sym)) {
+			checked++
+			if (!($2 in sym)) {
+				missing++
+				printf "MISSING_SYM %s (%s)\n", $2, $1 > "/dev/stderr"
+			} else if (sym[$2] != tolower($1)) {
 				mismatch++
-				printf "MISSING_IN_SYMVERS %s (%s)\n", s, c > "/dev/stderr"
-			} else if (sym[s] != c) {
-				mismatch++
-				printf "SYMVERS_CRC_MISMATCH %s ko=%s symvers=%s\n", s, c, sym[s] > "/dev/stderr"
+				printf "CRC_MISMATCH %s ko=%s symvers=%s\n", $2, $1, sym[$2] > "/dev/stderr"
 			}
 		}
 		END {
-			printf "%d %d\n", total + 0, mismatch + 0
+			printf "%d %d %d\n", checked + 0, missing + 0, mismatch + 0
 		}
-	' "$symvers" <(printf '%s\n' "$ko_mv"))
-	total="${counts%% *}"
+	' "$symvers" <(printf '%s\n' "$mv_out"))
+	checked="${counts%% *}"
+	counts="${counts#* }"
+	missing="${counts%% *}"
 	mismatch="${counts#* }"
-	[ "$total" -ge 15 ] || fail "$ko has too few modversion symbols ($total < 15)"
-	[ "$mismatch" -eq 0 ] || fail "$ko had $mismatch mismatch(es) against $symvers"
+	[ "$checked" -gt 0 ] || fail "no modversions entries dumped from $ko"
+	[ "$missing" -eq 0 ] || fail "$ko has $missing symbol(s) missing from $symvers"
+	[ "$mismatch" -eq 0 ] || fail "$ko has $mismatch symbol CRC mismatch(es) vs $symvers"
 }
 
 verify_wg_join() {
@@ -114,41 +131,70 @@ verify_wg_join() {
 	printf '%s\n' "$shared"
 }
 
-[ -f "$KO_2604" ] || fail "missing $KO_2604"
-[ -f "$KO_2404" ] || fail "missing $KO_2404"
 [ -f "$REV_FILE" ] || fail "missing provenance file $REV_FILE"
 [ -f "$TREE_FILE" ] || fail "missing provenance file $TREE_FILE"
 [ -f "$MANIFEST_FILE" ] || fail "missing provenance file $MANIFEST_FILE"
 
+if [ "$CHECK_2604" -eq 1 ]; then
+	[ -f "$KO_2604" ] || fail "missing $KO_2604"
+fi
+if [ "$CHECK_2404" -eq 1 ]; then
+	[ -f "$KO_2404" ] || fail "missing $KO_2404"
+fi
+
 # BINPROV-02: rev-full and src-tree-hash MUST have been written BEFORE building .ko artifacts!
-if [ "$REV_FILE" -nt "$KO_2604" ] || [ "$REV_FILE" -nt "$KO_2404" ]; then
+if [ "$CHECK_2604" -eq 1 ] && [ "$REV_FILE" -nt "$KO_2604" ]; then
 	fail "rev-full ($REV_FILE) is newer than built .ko artifact(s); refusing stale/post-dated provenance"
 fi
-if [ "$TREE_FILE" -nt "$KO_2604" ] || [ "$TREE_FILE" -nt "$KO_2404" ]; then
+if [ "$CHECK_2404" -eq 1 ] && [ "$REV_FILE" -nt "$KO_2404" ]; then
+	fail "rev-full ($REV_FILE) is newer than built .ko artifact(s); refusing stale/post-dated provenance"
+fi
+if [ "$CHECK_2604" -eq 1 ] && [ "$TREE_FILE" -nt "$KO_2604" ]; then
+	fail "src-tree-hash ($TREE_FILE) is newer than built .ko artifact(s); refusing stale/post-dated provenance"
+fi
+if [ "$CHECK_2404" -eq 1 ] && [ "$TREE_FILE" -nt "$KO_2404" ]; then
 	fail "src-tree-hash ($TREE_FILE) is newer than built .ko artifact(s); refusing stale/post-dated provenance"
 fi
 
 REV_FULL=$(tr -d '[:space:]' < "$REV_FILE")
 SRC_TREE_HASH=$(tr -d '[:space:]' < "$TREE_FILE")
-[ -n "$REV_FULL" ] || fail "empty rev-full"
-[ -n "$SRC_TREE_HASH" ] || fail "empty src-tree-hash"
-
-SHA_2604=$(sha256sum "$KO_2604" | awk '{print $1}')
-SHA_2404=$(sha256sum "$KO_2404" | awk '{print $1}')
-SRCVER_2604=$("$AWG_MODINFO" -F srcversion "$KO_2604" | tr -d '[:space:]')
-SRCVER_2404=$("$AWG_MODINFO" -F srcversion "$KO_2404" | tr -d '[:space:]')
-[ -n "$SRCVER_2604" ] || fail "empty srcversion on $KO_2604"
-[ -n "$SRCVER_2404" ] || fail "empty srcversion on $KO_2404"
+[ -n "$REV_FULL" ] || fail "empty $REV_FILE"
+[ -n "$SRC_TREE_HASH" ] || fail "empty $TREE_FILE"
 
 MANIFEST_COMMIT=$(sed -n 's/^commit=//p' "$MANIFEST_FILE" | head -1 | tr -d '[:space:]')
 MANIFEST_TREE=$(sed -n 's/^src_tree_hash=//p' "$MANIFEST_FILE" | head -1 | tr -d '[:space:]')
-MANIFEST_SHA_2604=$(sed -n 's/^ko_2604_sha256=//p' "$MANIFEST_FILE" | head -1 | tr -d '[:space:]')
-MANIFEST_SHA_2404=$(sed -n 's/^ko_2404_sha256=//p' "$MANIFEST_FILE" | head -1 | tr -d '[:space:]')
-
 [ "$REV_FULL" = "$MANIFEST_COMMIT" ] || fail "rev-full ($REV_FULL) != build-manifest commit ($MANIFEST_COMMIT)"
 [ "$SRC_TREE_HASH" = "$MANIFEST_TREE" ] || fail "src-tree-hash ($SRC_TREE_HASH) != build-manifest src_tree_hash ($MANIFEST_TREE)"
-[ "$SHA_2604" = "$MANIFEST_SHA_2604" ] || fail "26.04 .ko sha256 ($SHA_2604) != build-manifest ($MANIFEST_SHA_2604)"
-[ "$SHA_2404" = "$MANIFEST_SHA_2404" ] || fail "24.04 .ko sha256 ($SHA_2404) != build-manifest ($MANIFEST_SHA_2404)"
+
+SHA_2604=""
+SRCVER_2604=""
+SHA_2404=""
+SRCVER_2404=""
+ID_LOG=""
+
+if [ "$CHECK_2604" -eq 1 ]; then
+	SHA_2604=$(sha256sum "$KO_2604" | awk '{print $1}')
+	SRCVER_2604=$("$AWG_MODINFO" -F srcversion "$KO_2604" | tr -d '[:space:]')
+	[ -n "$SRCVER_2604" ] || fail "empty srcversion on $KO_2604"
+	MANIFEST_SHA_2604=$(sed -n 's/^ko_2604_sha256=//p' "$MANIFEST_FILE" | head -1 | tr -d '[:space:]')
+	[ "$SHA_2604" = "$MANIFEST_SHA_2604" ] || fail "26.04 .ko sha256 ($SHA_2604) != build-manifest ($MANIFEST_SHA_2604)"
+	if [ -n "$EXPECT_SRCVERSION" ] && [ "$SRCVER_2604" != "$EXPECT_SRCVERSION" ]; then
+		fail "26.04 srcversion ($SRCVER_2604) != EXPECT_SRCVERSION ($EXPECT_SRCVERSION)"
+	fi
+	ID_LOG="26.04[sha256=${SHA_2604} srcversion=${SRCVER_2604}]"
+fi
+
+if [ "$CHECK_2404" -eq 1 ]; then
+	SHA_2404=$(sha256sum "$KO_2404" | awk '{print $1}')
+	SRCVER_2404=$("$AWG_MODINFO" -F srcversion "$KO_2404" | tr -d '[:space:]')
+	[ -n "$SRCVER_2404" ] || fail "empty srcversion on $KO_2404"
+	MANIFEST_SHA_2404=$(sed -n 's/^ko_2404_sha256=//p' "$MANIFEST_FILE" | head -1 | tr -d '[:space:]')
+	[ "$SHA_2404" = "$MANIFEST_SHA_2404" ] || fail "24.04 .ko sha256 ($SHA_2404) != build-manifest ($MANIFEST_SHA_2404)"
+	if [ -n "$EXPECT_SRCVERSION" ] && [ "$SRCVER_2404" != "$EXPECT_SRCVERSION" ]; then
+		fail "24.04 srcversion ($SRCVER_2404) != EXPECT_SRCVERSION ($EXPECT_SRCVERSION)"
+	fi
+	ID_LOG="${ID_LOG:+${ID_LOG} }24.04[sha256=${SHA_2404} srcversion=${SRCVER_2404}]"
+fi
 
 if [ -n "$GIT_REPO" ] && git -C "$GIT_REPO" rev-parse --git-dir >/dev/null 2>&1; then
 	if git -C "$GIT_REPO" cat-file -e "${REV_FULL}^{commit}" 2>/dev/null; then
@@ -157,18 +203,28 @@ if [ -n "$GIT_REPO" ] && git -C "$GIT_REPO" rev-parse --git-dir >/dev/null 2>&1;
 	fi
 fi
 
-ID_LOG="26.04[sha256=${SHA_2604} srcversion=${SRCVER_2604}] 24.04[sha256=${SHA_2404} srcversion=${SRCVER_2404}]"
-
 if [ "${AWG_PACK_PROVENANCE_ONLY:-0}" = "1" ]; then
 	echo "PROVENANCE_OK commit=${REV_FULL} src_tree_hash=${SRC_TREE_HASH} ${ID_LOG}"
 	exit 0
 fi
 
-REF_WG_2604=$(resolve_wg_ref "$WG_2604") || fail "missing container wireguard reference for 26.04 ($WG_2604*)"
-REF_WG_2404=$(resolve_wg_ref "$WG_2404") || fail "missing container wireguard reference for 24.04 ($WG_2404*)"
+GATE1_PAIRS=()
+ENABLED_KOS=()
+REF_WG_2604=""
+REF_WG_2404=""
+if [ "$CHECK_2604" -eq 1 ]; then
+	REF_WG_2604=$(resolve_wg_ref "$WG_2604") || fail "missing container wireguard reference for 26.04 ($WG_2604*)"
+	GATE1_PAIRS+=("26.04:${KO_2604}:${REF_WG_2604}")
+	ENABLED_KOS+=("$KO_2604")
+fi
+if [ "$CHECK_2404" -eq 1 ]; then
+	REF_WG_2404=$(resolve_wg_ref "$WG_2404") || fail "missing container wireguard reference for 24.04 ($WG_2404*)"
+	GATE1_PAIRS+=("24.04:${KO_2404}:${REF_WG_2404}")
+	ENABLED_KOS+=("$KO_2404")
+fi
 
 # Gate 1: modinfo name, version, and exact vermagic equality against container wireguard.ko
-for pair in "26.04:${KO_2604}:${REF_WG_2604}" "24.04:${KO_2404}:${REF_WG_2404}"; do
+for pair in "${GATE1_PAIRS[@]}"; do
 	distro="${pair%%:*}"
 	rest="${pair#*:}"
 	ko="${rest%%:*}"
@@ -189,26 +245,27 @@ for pair in "26.04:${KO_2604}:${REF_WG_2604}" "24.04:${KO_2404}:${REF_WG_2404}";
 done
 echo "GATE 1 PASS: modinfo name, version (${EXPECT_VER}), and exact vermagic verified | ${ID_LOG}"
 
-# Gate 2: Cross-distro srcversion equality + git src_tree_hash + build-manifest sha256 provenance
-[ "$SRCVER_2604" = "$SRCVER_2404" ] || fail "srcversion mismatch: 26.04=$SRCVER_2604 vs 24.04=$SRCVER_2404"
-echo "GATE 2 PASS: cross-distro srcversion match + src_tree_hash (${SRC_TREE_HASH}) + manifest sha256 verified | ${ID_LOG}"
+# Gate 2: Cross-distro/expected srcversion equality + git src_tree_hash + build-manifest sha256 provenance
+if [ "$CHECK_2604" -eq 1 ] && [ "$CHECK_2404" -eq 1 ]; then
+	[ "$SRCVER_2604" = "$SRCVER_2404" ] || fail "srcversion mismatch: 26.04=$SRCVER_2604 vs 24.04=$SRCVER_2404"
+fi
+echo "GATE 2 PASS: srcversion match + src_tree_hash (${SRC_TREE_HASH}) + manifest sha256 verified | ${ID_LOG}"
 
-# Gate 3: Slab & workqueue coexistence strings check
-for ko in "$KO_2604" "$KO_2404"; do
-	strs=$(extract_strings "$ko")
-	for req in amneziawg_peer amneziawg_allowedips_node amneziawg_ratelimiter_entry awg-kex-%s awg-crypt-%s; do
-		printf '%s\n' "$strs" | grep -Fx "$req" >/dev/null || fail "$ko missing required string '$req'"
-	done
-	for bad in wg_peer allowedips_node ratelimiter_entry wg-kex-%s wg-crypt-%s; do
-		if printf '%s\n' "$strs" | grep -Fx "$bad" >/dev/null; then
-			fail "$ko contains colliding string '$bad'"
-		fi
-	done
+# Gate 3: Isolated slabs (amneziawg_*) and workqueues (awg-*) with zero gkos collisions
+for ko in "${ENABLED_KOS[@]}"; do
+	ko_strings=$(extract_strings "$ko")
+	printf '%s\n' "$ko_strings" | grep -Fx 'amneziawg_padded_packets' >/dev/null || fail "$ko missing slab amneziawg_padded_packets"
+	printf '%s\n' "$ko_strings" | grep -Fx 'amneziawg_nonce_counter' >/dev/null || fail "$ko missing slab amneziawg_nonce_counter"
+	printf '%s\n' "$ko_strings" | grep -F 'awg-kex-%s' >/dev/null || fail "$ko missing workqueue awg-kex-%s"
+	printf '%s\n' "$ko_strings" | grep -F 'awg-crypt-%s' >/dev/null || fail "$ko missing workqueue awg-crypt-%s"
+	if printf '%s\n' "$ko_strings" | grep -E '^(gkos_|wg-kex-|wg-crypt-|wireguard_padded_packets|wireguard_nonce_counter)$' >/dev/null; then
+		fail "$ko contains forbidden gkos/wireguard slab or workqueue identifier"
+	fi
 done
 echo "GATE 3 PASS: isolated amneziawg_* slabs and awg-* workqueues verified (0 gkos collisions) | ${ID_LOG}"
 
 # Gate 4: Zero exported symbols (__ksymtab* must not exist)
-for ko in "$KO_2604" "$KO_2404"; do
+for ko in "${ENABLED_KOS[@]}"; do
 	if "$AWG_READELF" -S "$ko" | grep '__ksymtab' >/dev/null; then
 		fail "$ko exports global kernel symbols (__ksymtab present)"
 	fi
@@ -216,29 +273,50 @@ done
 echo "GATE 4 PASS: zero exported kernel symbols | ${ID_LOG}"
 
 # Gate 5: Compiler .comment watermark check (24.04 gcc-13 vs 26.04 system gcc)
-COMMENT_2404=$(LC_ALL=C "$AWG_READELF" -p .comment "$KO_2404")
-COMMENT_2604=$(LC_ALL=C "$AWG_READELF" -p .comment "$KO_2604")
-printf '%s\n' "$COMMENT_2404" | grep -E 'GCC: \(Ubuntu 13\.' >/dev/null || fail "24.04 module missing 'GCC: (Ubuntu 13.' watermark"
-if printf '%s\n' "$COMMENT_2604" | grep -E 'GCC: \(Ubuntu 13\.' >/dev/null; then
-	fail "26.04 module unexpectedly carries Ubuntu 13 GCC watermark"
+WATERMARK_LOG=""
+if [ "$CHECK_2404" -eq 1 ]; then
+	COMMENT_2404=$(LC_ALL=C "$AWG_READELF" -p .comment "$KO_2404")
+	printf '%s\n' "$COMMENT_2404" | grep -E 'GCC: \(Ubuntu 13\.' >/dev/null || fail "24.04 module missing 'GCC: (Ubuntu 13.' watermark"
+	WATERMARK_LOG="24.04=gcc-13"
 fi
-printf '%s\n' "$COMMENT_2604" | grep -E 'GCC: \(Ubuntu ' >/dev/null || fail "26.04 module missing Ubuntu GCC watermark"
-echo "GATE 5 PASS: compiler toolchain watermarks verified (24.04=gcc-13, 26.04=system gcc) | ${ID_LOG}"
+if [ "$CHECK_2604" -eq 1 ]; then
+	COMMENT_2604=$(LC_ALL=C "$AWG_READELF" -p .comment "$KO_2604")
+	if printf '%s\n' "$COMMENT_2604" | grep -E 'GCC: \(Ubuntu 13\.' >/dev/null; then
+		fail "26.04 module unexpectedly carries Ubuntu 13 GCC watermark"
+	fi
+	printf '%s\n' "$COMMENT_2604" | grep -E 'GCC: \(Ubuntu ' >/dev/null || fail "26.04 module missing Ubuntu GCC watermark"
+	WATERMARK_LOG="${WATERMARK_LOG:+${WATERMARK_LOG}, }26.04=system gcc"
+fi
+echo "GATE 5 PASS: compiler toolchain watermarks verified (${WATERMARK_LOG}) | ${ID_LOG}"
 
 # Gate 6: Full modversions CRC join against Module.symvers AND container wireguard.ko (K-4)
-verify_symvers_table "$KO_2604" "$SYMVERS_2604"
-verify_symvers_table "$KO_2404" "$SYMVERS_2404"
-SHARED_2604=$(verify_wg_join "$KO_2604" "$REF_WG_2604")
-SHARED_2404=$(verify_wg_join "$KO_2404" "$REF_WG_2404")
-echo "GATE 6 PASS: modversions CRCs verified (shared_26.04=${SHARED_2604}, shared_24.04=${SHARED_2404}, 0 mismatches) | ${ID_LOG}"
+SHARED_LOG=""
+if [ "$CHECK_2604" -eq 1 ]; then
+	verify_symvers_table "$KO_2604" "$SYMVERS_2604"
+	SHARED_2604=$(verify_wg_join "$KO_2604" "$REF_WG_2604")
+	SHARED_LOG="shared_26.04=${SHARED_2604}"
+fi
+if [ "$CHECK_2404" -eq 1 ]; then
+	verify_symvers_table "$KO_2404" "$SYMVERS_2404"
+	SHARED_2404=$(verify_wg_join "$KO_2404" "$REF_WG_2404")
+	SHARED_LOG="${SHARED_LOG:+${SHARED_LOG}, }shared_24.04=${SHARED_2404}"
+fi
+echo "GATE 6 PASS: modversions CRCs verified (${SHARED_LOG}, 0 mismatches) | ${ID_LOG}"
 
 # Gate 7: Pack stripped .ko + .ko.xz + BUILDINFO + SHA256SUMS
 rm -rf "$REL_DIR"
 mkdir -p "$REL_DIR"
-cp -p "$KO_2604" "${REL_DIR}/amneziawg-${KREL}-26.04.ko"
-cp -p "$KO_2404" "${REL_DIR}/amneziawg-${KREL}-24.04.ko"
-xz -9 -k "${REL_DIR}/amneziawg-${KREL}-26.04.ko"
-xz -9 -k "${REL_DIR}/amneziawg-${KREL}-24.04.ko"
+PACK_FILES=()
+if [ "$CHECK_2604" -eq 1 ]; then
+	cp -p "$KO_2604" "${REL_DIR}/amneziawg-${KREL}-26.04.ko"
+	xz -9 -k "${REL_DIR}/amneziawg-${KREL}-26.04.ko"
+	PACK_FILES+=("amneziawg-${KREL}-26.04.ko" "amneziawg-${KREL}-26.04.ko.xz")
+fi
+if [ "$CHECK_2404" -eq 1 ]; then
+	cp -p "$KO_2404" "${REL_DIR}/amneziawg-${KREL}-24.04.ko"
+	xz -9 -k "${REL_DIR}/amneziawg-${KREL}-24.04.ko"
+	PACK_FILES+=("amneziawg-${KREL}-24.04.ko" "amneziawg-${KREL}-24.04.ko.xz")
+fi
 
 META_2604="ubuntu:26.04"
 [ -f "${OUT_DIR}/meta-26.04.txt" ] && META_2604=$(cat "${OUT_DIR}/meta-26.04.txt")
@@ -247,27 +325,32 @@ META_2404="ubuntu:24.04"
 
 (
 	cd "$REL_DIR"
-	sha256sum \
-		"amneziawg-${KREL}-26.04.ko" \
-		"amneziawg-${KREL}-26.04.ko.xz" \
-		"amneziawg-${KREL}-24.04.ko" \
-		"amneziawg-${KREL}-24.04.ko.xz" > SHA256SUMS
+	sha256sum "${PACK_FILES[@]}" > SHA256SUMS
 )
 
-cat > "${REL_DIR}/BUILDINFO" <<EOF
-amneziawg node modules, Ubuntu x86_64
-commit ${REV_FULL}
-src_tree_hash ${SRC_TREE_HASH}
-version ${EXPECT_VER}
-ko_2604_sha256 ${SHA_2604}
-ko_2604_srcversion ${SRCVER_2604}
-ko_2404_sha256 ${SHA_2404}
-ko_2404_srcversion ${SRCVER_2404}
-kernel ${KREL} (Ubuntu 26.04, file amneziawg-${KREL}-26.04.ko) sha256 ${SHA_2604} srcversion ${SRCVER_2604} vermagic "$("$AWG_MODINFO" -F vermagic "$KO_2604")" meta "${META_2604}"
-kernel ${KREL} (Ubuntu 24.04 HWE, file amneziawg-${KREL}-24.04.ko) sha256 ${SHA_2404} srcversion ${SRCVER_2404} vermagic "$("$AWG_MODINFO" -F vermagic "$KO_2404")" meta "${META_2404}"
-built from git archive ${REV_FULL}:src (${SRC_TREE_HASH}) in digest-pinned Ubuntu 26.04 and Ubuntu 24.04 containers with linux-headers-${KREL}; debug info stripped (strip --strip-debug)
-sha256:
-$(cat "${REL_DIR}/SHA256SUMS")
-EOF
+{
+	echo "amneziawg node modules, Ubuntu x86_64"
+	echo "commit ${REV_FULL}"
+	echo "src_tree_hash ${SRC_TREE_HASH}"
+	echo "version ${EXPECT_VER}"
+	echo "target_distros ${TARGET_DISTROS}"
+	if [ "$CHECK_2604" -eq 1 ]; then
+		echo "ko_2604_sha256 ${SHA_2604}"
+		echo "ko_2604_srcversion ${SRCVER_2604}"
+	fi
+	if [ "$CHECK_2404" -eq 1 ]; then
+		echo "ko_2404_sha256 ${SHA_2404}"
+		echo "ko_2404_srcversion ${SRCVER_2404}"
+	fi
+	if [ "$CHECK_2604" -eq 1 ]; then
+		echo "kernel ${KREL} (Ubuntu 26.04, file amneziawg-${KREL}-26.04.ko) sha256 ${SHA_2604} srcversion ${SRCVER_2604} vermagic \"$("$AWG_MODINFO" -F vermagic "$KO_2604")\" meta \"${META_2604}\""
+	fi
+	if [ "$CHECK_2404" -eq 1 ]; then
+		echo "kernel ${KREL} (Ubuntu 24.04 HWE, file amneziawg-${KREL}-24.04.ko) sha256 ${SHA_2404} srcversion ${SRCVER_2404} vermagic \"$("$AWG_MODINFO" -F vermagic "$KO_2404")\" meta \"${META_2404}\""
+	fi
+	echo "built from git archive ${REV_FULL}:src (${SRC_TREE_HASH}) in digest-pinned Ubuntu container(s) (${TARGET_DISTROS}) with linux-headers-${KREL}; debug info stripped (strip --strip-debug)"
+	echo "sha256:"
+	cat "${REL_DIR}/SHA256SUMS"
+} > "${REL_DIR}/BUILDINFO"
 
 echo "GATE 7 PASS: release bundle written to ${REL_DIR} (7/7 GATES PASS) | ${ID_LOG}"

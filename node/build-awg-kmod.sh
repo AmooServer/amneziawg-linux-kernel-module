@@ -15,8 +15,23 @@ WORK_DIR="${WORK_DIR:-/var/lib/masoud-project-temp/PG-AWG-kmod-v31-amoopg2}"
 MOD_SRC_DIR="${MOD_SRC_DIR:-$REPO_DEFAULT}"
 VER="${VER:-3.1.20261113-02-amoopg.3}"
 KREL="${KREL:-7.0.0-44-generic}"
+TARGET_DISTROS="${TARGET_DISTROS-26.04 24.04}"
 IMG_2604="${IMG_2604:-ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd}"
 IMG_2404="${IMG_2404:-ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391}"
+
+BUILD_2604=0
+BUILD_2404=0
+for _d in $TARGET_DISTROS; do
+	case "$_d" in
+		26.04) BUILD_2604=1 ;;
+		24.04) BUILD_2404=1 ;;
+		*) echo "FATAL: unsupported distro '${_d}' in TARGET_DISTROS (allowed: 26.04, 24.04)" >&2; exit 2 ;;
+	esac
+done
+if [ "$BUILD_2604" -eq 0 ] && [ "$BUILD_2404" -eq 0 ]; then
+	echo "FATAL: TARGET_DISTROS must list at least one distro (26.04 or 24.04)" >&2
+	exit 2
+fi
 
 if [ -z "$WANT_SHA" ]; then
 	echo "FATAL: WANT_SHA commit argument is mandatory (usage: build-awg-kmod.sh <COMMIT_SHA>)" >&2
@@ -61,10 +76,11 @@ printf '%s\n' "$SRC_TREE_HASH" > "${WORK_DIR}/out/src-tree-hash"
 git -C "$MOD_SRC_DIR" archive --format=tar "$RESOLVED_SHA" src > "${WORK_DIR}/src-archive.tar"
 
 if [ "${AWG_BUILD_PREFLIGHT_ONLY:-0}" = "1" ]; then
-	echo "PREFLIGHT_OK commit=${RESOLVED_SHA} src_tree_hash=${SRC_TREE_HASH}"
+	echo "PREFLIGHT_OK commit=${RESOLVED_SHA} src_tree_hash=${SRC_TREE_HASH} krel=${KREL} distros=${TARGET_DISTROS}"
 	exit 0
 fi
 
+if [ "$BUILD_2604" -eq 1 ]; then
 echo "== $(date -u +%T) building Ubuntu 26.04 module (${KREL}) from ${RESOLVED_SHA} in ${IMG_2604}"
 docker run --rm --network host -v "${WORK_DIR}:/work" "$IMG_2604" bash -euxo pipefail -c '
 	export DEBIAN_FRONTEND=noninteractive
@@ -98,6 +114,9 @@ docker run --rm --network host -v "${WORK_DIR}:/work" "$IMG_2604" bash -euxo pip
 	printf "image=%s headers=%s compiler=%s\n" "'"${IMG_2604}"'" "$HDR_VER" "$(x86_64-linux-gnu-gcc --version | head -1)" > /work/out/meta-26.04.txt
 '
 
+fi
+
+if [ "$BUILD_2404" -eq 1 ]; then
 echo "== $(date -u +%T) building Ubuntu 24.04 HWE module (${KREL}) from ${RESOLVED_SHA} in ${IMG_2404}"
 docker run --rm --network host -v "${WORK_DIR}:/work" "$IMG_2404" bash -euxo pipefail -c '
 	export DEBIAN_FRONTEND=noninteractive
@@ -109,7 +128,7 @@ docker run --rm --network host -v "${WORK_DIR}:/work" "$IMG_2404" bash -euxo pip
 		apt-get install -y -qq --no-install-recommends "linux-image-unsigned-'"${KREL}"'"
 	HDR_VER=$(dpkg-query -W -f="\${Version}" "linux-headers-'"${KREL}"'")
 	case "$HDR_VER" in
-		7.0.0-44*~24.04*) ;;
+		'"${KREL%-generic}"'*~24.04*) ;;
 		*) echo "FATAL: expected 24.04 HWE headers (7.0.0-44*~24.04*), got $HDR_VER" >&2; exit 2 ;;
 	esac
 	rm -rf /tmp/build && mkdir -p /tmp/build && tar -xf /work/src-archive.tar -C /tmp/build && cd /tmp/build/src
@@ -132,21 +151,28 @@ docker run --rm --network host -v "${WORK_DIR}:/work" "$IMG_2404" bash -euxo pip
 	printf "image=%s headers=%s compiler=%s\n" "'"${IMG_2404}"'" "$HDR_VER" "$(x86_64-linux-gnu-gcc-13 --version | head -1)" > /work/out/meta-24.04.txt
 '
 
-SHA_2604=$(sha256sum "${WORK_DIR}/out/amneziawg-${KREL}-26.04.ko" | awk '{print $1}')
-SHA_2404=$(sha256sum "${WORK_DIR}/out/amneziawg-${KREL}-24.04.ko" | awk '{print $1}')
-SRCVER_2604=$(modinfo -F srcversion "${WORK_DIR}/out/amneziawg-${KREL}-26.04.ko" | tr -d '[:space:]')
-SRCVER_2404=$(modinfo -F srcversion "${WORK_DIR}/out/amneziawg-${KREL}-24.04.ko" | tr -d '[:space:]')
+fi
 
-cat > "${WORK_DIR}/out/build-manifest.txt" <<EOF
-commit=${RESOLVED_SHA}
-src_tree_hash=${SRC_TREE_HASH}
-version=${VER}
-image_2604=${IMG_2604}
-image_2404=${IMG_2404}
-ko_2604_sha256=${SHA_2604}
-ko_2604_srcversion=${SRCVER_2604}
-ko_2404_sha256=${SHA_2404}
-ko_2404_srcversion=${SRCVER_2404}
-EOF
+{
+	printf 'commit=%s\n' "${RESOLVED_SHA}"
+	printf 'src_tree_hash=%s\n' "${SRC_TREE_HASH}"
+	printf 'version=%s\n' "${VER}"
+	printf 'kernel=%s\n' "${KREL}"
+	printf 'target_distros=%s\n' "${TARGET_DISTROS}"
+	if [ "$BUILD_2604" -eq 1 ]; then
+		SHA_2604=$(sha256sum "${WORK_DIR}/out/amneziawg-${KREL}-26.04.ko" | awk '{print $1}')
+		SRCVER_2604=$(modinfo -F srcversion "${WORK_DIR}/out/amneziawg-${KREL}-26.04.ko" | tr -d '[:space:]')
+		printf 'image_2604=%s\n' "${IMG_2604}"
+		printf 'ko_2604_sha256=%s\n' "${SHA_2604}"
+		printf 'ko_2604_srcversion=%s\n' "${SRCVER_2604}"
+	fi
+	if [ "$BUILD_2404" -eq 1 ]; then
+		SHA_2404=$(sha256sum "${WORK_DIR}/out/amneziawg-${KREL}-24.04.ko" | awk '{print $1}')
+		SRCVER_2404=$(modinfo -F srcversion "${WORK_DIR}/out/amneziawg-${KREL}-24.04.ko" | tr -d '[:space:]')
+		printf 'image_2404=%s\n' "${IMG_2404}"
+		printf 'ko_2404_sha256=%s\n' "${SHA_2404}"
+		printf 'ko_2404_srcversion=%s\n' "${SRCVER_2404}"
+	fi
+} > "${WORK_DIR}/out/build-manifest.txt"
 
-echo "== $(date -u +%T) dual-distro build complete (commit=${RESOLVED_SHA} src_tree_hash=${SRC_TREE_HASH})"
+echo "== $(date -u +%T) build complete (krel=${KREL} distros=${TARGET_DISTROS} commit=${RESOLVED_SHA} src_tree_hash=${SRC_TREE_HASH})"
