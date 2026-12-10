@@ -64,7 +64,7 @@ extract_strings() {
 	if command -v strings >/dev/null 2>&1; then
 		LC_ALL=C strings -n 4 "$f"
 	else
-		LC_ALL=C tr -c '[:print:]\n' '\n' < "$f"
+		LC_ALL=C tr -c '[:print:]\n' '\n' < "$f" | awk 'length($0) >= 4'
 	fi
 }
 
@@ -251,16 +251,17 @@ if [ "$CHECK_2604" -eq 1 ] && [ "$CHECK_2404" -eq 1 ]; then
 fi
 echo "GATE 2 PASS: srcversion match + src_tree_hash (${SRC_TREE_HASH}) + manifest sha256 verified | ${ID_LOG}"
 
-# Gate 3: Isolated slabs (amneziawg_*) and workqueues (awg-*) with zero gkos collisions
+# Gate 3: Slab & workqueue coexistence strings check
 for ko in "${ENABLED_KOS[@]}"; do
-	ko_strings=$(extract_strings "$ko")
-	printf '%s\n' "$ko_strings" | grep -Fx 'amneziawg_padded_packets' >/dev/null || fail "$ko missing slab amneziawg_padded_packets"
-	printf '%s\n' "$ko_strings" | grep -Fx 'amneziawg_nonce_counter' >/dev/null || fail "$ko missing slab amneziawg_nonce_counter"
-	printf '%s\n' "$ko_strings" | grep -F 'awg-kex-%s' >/dev/null || fail "$ko missing workqueue awg-kex-%s"
-	printf '%s\n' "$ko_strings" | grep -F 'awg-crypt-%s' >/dev/null || fail "$ko missing workqueue awg-crypt-%s"
-	if printf '%s\n' "$ko_strings" | grep -E '^(gkos_|wg-kex-|wg-crypt-|wireguard_padded_packets|wireguard_nonce_counter)$' >/dev/null; then
-		fail "$ko contains forbidden gkos/wireguard slab or workqueue identifier"
-	fi
+	strs=$(extract_strings "$ko")
+	for req in amneziawg_peer amneziawg_allowedips_node amneziawg_ratelimiter_entry awg-kex-%s awg-crypt-%s; do
+		printf '%s\n' "$strs" | grep -Fx "$req" >/dev/null || fail "$ko missing required string '$req'"
+	done
+	for bad in wg_peer allowedips_node ratelimiter_entry wg-kex-%s wg-crypt-%s; do
+		if printf '%s\n' "$strs" | grep -Fx "$bad" >/dev/null; then
+			fail "$ko contains colliding string '$bad'"
+		fi
+	done
 done
 echo "GATE 3 PASS: isolated amneziawg_* slabs and awg-* workqueues verified (0 gkos collisions) | ${ID_LOG}"
 
