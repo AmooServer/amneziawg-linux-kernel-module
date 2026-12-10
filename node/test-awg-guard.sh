@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0
-# K09 Automated 34-Case Host Crash-Guard, Provenance & Zero-gkos-Impact Rollback Suite
+# K09 Automated 39-Case Host Crash-Guard, Provenance & Zero-gkos-Impact Rollback Suite
 # Runs inside an isolated throwaway QEMU VM (/etc/amoopg-throwaway-vm), or in pure
 # zero-host-mutation mock mode when AWG_MOCK_UNIT_ONLY=1.
 # Never touches real /etc/modprobe.d, /lib/modules, gkos, or .env files.
@@ -1409,6 +1409,52 @@ rm -f "$RB35/on-exit" "$RB35/order.log"
 [ "$rc" -eq 0 ] || fail_case 38 "rollback exited $rc when the AmneziaWG worker did not exit within the wait: $out38"
 printf '%s\n' "$out38" | grep -Fq 'still exiting' || fail_case 38 "no warning when the AmneziaWG worker did not exit within the wait: $out38"
 pass_case 38 "rollback_checks_after_awg_worker_exit"
+
+# Case 39: single_distro_build_and_pack_target_distros (7.0.0-48-generic Ubuntu 26.04 single-distro pack + EXPECT_SRCVERSION)
+C39_WORK="$MROOT/c39work"
+C39_OUT="$C39_WORK/out"
+C39_GIT="$MROOT/c39git"
+rm -rf "$C39_WORK" "$C39_GIT"
+mkdir -p "$C39_GIT/src"
+git -C "$C39_GIT" init -q
+git -C "$C39_GIT" config user.email "test@amoopg.local"
+git -C "$C39_GIT" config user.name "Test"
+printf 'int y = 1;\n' > "$C39_GIT/src/dummy.c"
+git -C "$C39_GIT" add src/dummy.c
+git -C "$C39_GIT" commit -q -m "c39 clean commit"
+C39_SHA=$(git -C "$C39_GIT" rev-parse HEAD)
+C39_TREE=$(git -C "$C39_GIT" rev-parse "${C39_SHA}:src")
+
+if WORK_DIR="$C39_WORK" MOD_SRC_DIR="$C39_GIT" TARGET_DISTROS="bogus" AWG_BUILD_PREFLIGHT_ONLY=1 "$AWG_BUILD" "$C39_SHA" >/dev/null 2>&1; then
+	fail_case 39 "build-awg-kmod.sh accepted unsupported TARGET_DISTROS=bogus"
+fi
+if WORK_DIR="$C39_WORK" MOD_SRC_DIR="$C39_GIT" TARGET_DISTROS="" AWG_BUILD_PREFLIGHT_ONLY=1 "$AWG_BUILD" "$C39_SHA" >/dev/null 2>&1; then
+	fail_case 39 "build-awg-kmod.sh accepted empty TARGET_DISTROS"
+fi
+out39_b=$(WORK_DIR="$C39_WORK" MOD_SRC_DIR="$C39_GIT" KREL="7.0.0-48-generic" TARGET_DISTROS="26.04" AWG_BUILD_PREFLIGHT_ONLY=1 "$AWG_BUILD" "$C39_SHA" 2>&1) || fail_case 39 "single-distro preflight failed: $out39_b"
+printf '%s\n' "$out39_b" | grep -Fq 'krel=7.0.0-48-generic distros=26.04' || fail_case 39 "unexpected preflight output: $out39_b"
+
+# Single-distro 26.04 provenance verification (no 24.04 .ko present) + EXPECT_SRCVERSION gate
+printf 'fake-ko-48-2604\n' > "$C39_OUT/amneziawg-7.0.0-48-generic-26.04.ko"
+C39_KO_SHA=$(sha256sum "$C39_OUT/amneziawg-7.0.0-48-generic-26.04.ko" | awk '{print $1}')
+cat > "$C39_OUT/build-manifest.txt" <<EOF_C39
+commit=${C39_SHA}
+src_tree_hash=${C39_TREE}
+version=3.1.20261113-02-amoopg.3
+kernel=7.0.0-48-generic
+target_distros=26.04
+ko_2604_sha256=${C39_KO_SHA}
+ko_2604_srcversion=ABCD1234EF5678901234567
+EOF_C39
+out39_p=$(GIT_REPO="$C39_GIT" KREL="7.0.0-48-generic" TARGET_DISTROS="26.04" EXPECT_SRCVERSION="ABCD1234EF5678901234567" AWG_MODINFO="$MOCK_MODINFO" AWG_PACK_PROVENANCE_ONLY=1 "$AWG_PACK" "$C39_OUT" "$C39_WORK/rel" 2>&1) || fail_case 39 "single-distro pack provenance failed: $out39_p"
+printf '%s\n' "$out39_p" | grep -Fq 'PROVENANCE_OK' || fail_case 39 "missing PROVENANCE_OK: $out39_p"
+if GIT_REPO="$C39_GIT" KREL="7.0.0-48-generic" TARGET_DISTROS="26.04" EXPECT_SRCVERSION="WRONGSRCVER" AWG_MODINFO="$MOCK_MODINFO" AWG_PACK_PROVENANCE_ONLY=1 "$AWG_PACK" "$C39_OUT" "$C39_WORK/rel" >/dev/null 2>&1; then
+	fail_case 39 "verify-and-pack accepted mismatched EXPECT_SRCVERSION"
+fi
+if GIT_REPO="$C39_GIT" KREL="7.0.0-48-generic" TARGET_DISTROS="bogus" AWG_MODINFO="$MOCK_MODINFO" AWG_PACK_PROVENANCE_ONLY=1 "$AWG_PACK" "$C39_OUT" "$C39_WORK/rel" >/dev/null 2>&1; then
+	fail_case 39 "verify-and-pack accepted unsupported TARGET_DISTROS=bogus"
+fi
+pass_case 39 "single_distro_build_and_pack_target_distros"
 
 GKOS_POST_SHA=$(sha256sum "$TROOT/gkos-sbin/gkos-node" "$TROOT/var-lib-gkos/armed")
 [ "$GKOS_PRE_SHA" = "$GKOS_POST_SHA" ] || fail_case 27 "gkos canary files changed!"
